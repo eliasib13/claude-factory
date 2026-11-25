@@ -1,0 +1,766 @@
+#!/usr/bin/env python3
+"""factory-mutate: run real mutation-testing tools on the code changed by a factory task.
+
+Detects the stack of each changed source file and runs the matching established tool, scoped to
+the changed files only (JS / TS: to the changed lines, plus the neighbours of deleted lines):
+  Python      -> mutmut 3        (project venv if it has mutmut, else `uv run --with`, else uvx)
+  JS / TS     -> StrykerJS       (project-local install + runner plugin if present, else npx with
+                                  the generic "command" runner that runs `npm test`)
+  Rust        -> cargo-mutants   (requires `cargo install cargo-mutants`)
+
+It never modifies the project: mutmut runs in a temporary copy, and Stryker / cargo-mutants are
+pointed at temp dirs for their sandboxes and reports.
+
+Usage:
+  factory-mutate [--base REF] [--files F ...] [--min-score N] [--equivalent FILE]
+                 [--timeout SECONDS] [--json OUT] [--root DIR] [--all-lines]
+  factory-mutate --rescore REPORT [--min-score N] [--equivalent FILE] [--json OUT]
+
+  --base REF        diff base used to find changed files (default: HEAD, i.e. the uncommitted
+                    work; with no commits yet, every source file counts)
+  --files F ...     mutate exactly these files instead of the changed ones; whole files, unless
+                    --base is given too (then only their lines changed since REF)
+  --all-lines       mutate whole files, not only the changed lines
+  --rescore REPORT  run no mutants: recompute the result of an earlier --json report with the
+                    current --equivalent file. Refused if the project changed since that run.
+  --min-score N     mutation score threshold in percent (default 80)
+  --equivalent FILE mutant IDs (one per line, '#' comments allowed) judged equivalent: they're
+                    excluded from the score and from the survivor list
+                    (default: .factory/mutation-equivalent.txt if it exists)
+  --timeout S       timeout per tool run in seconds (default 1200); Stryker runs in batches of
+                    files, and each batch gets this limit
+  --json OUT        also write the machine-readable result to OUT
+  --doctor          don't mutate: report, for every project in the repo, which tool and mode
+                    would run, and the exact install command that would make it optimal.
+                    Ends with `DOCTOR: OK | ACTION RECOMMENDED`
+
+Output: a Markdown report on stdout ending with exactly one line
+  RESULT: PASS | FAIL | SKIPPED | ERROR
+Exit codes: 0 PASS or SKIPPED, 1 FAIL (score below threshold), 2 ERROR (tool missing or broken).
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+IGNORED_DIRS = {".git", "node_modules", ".venv", "venv", "env", "dist", "build", "target",
+                "mutants", ".factory", ".stryker-tmp", "__pycache__", "coverage", "vendor",
+                ".tox", ".mypy_cache", ".pytest_cache", "reports"}
+PY_TEST = re.compile(r"(^|/)(tests?|testing)/|(^|/)test_[^/]*\.py$|_test\.py$|(^|/)conftest\.py$")
+JS_EXT = (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts")
+JS_TEST = re.compile(r"(^|/)(__tests__|tests?|__mocks__|e2e)/|\.(test|spec)\.[cm]?[jt]sx?$"
+                     r"|(^|/)[^/]*\.config\.[cm]?[jt]s$|(^|/)\.?stryker[^/]*$|\.d\.ts$")
+
+
+def sh(cmd, cwd, timeout, env=None, grace=0):
+    """grace: seconds to let the main process finish after SIGINT on a timeout, before SIGKILL."""
+    try:
+        # Own session, so a timeout can also kill the tool's worker processes.
+        p = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                             env=env, shell=isinstance(cmd, str), start_new_session=True)
+        try:
+            out, err = p.communicate(timeout=timeout)
+            return p.returncode, out + err
+        except subprocess.TimeoutExpired:
+            if grace:
+                # Main process only: killing its workers could make mutants look like timeouts.
+                os.kill(p.pid, signal.SIGINT)
+                try:
+                    p.communicate(timeout=grace)
+                except subprocess.TimeoutExpired:
+                    pass
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            out, err = p.communicate()
+            return 124, out + err + f"\n[factory-mutate] timed out after {timeout}s"
+        except BaseException:
+            os.killpg(p.pid, signal.SIGKILL)
+            raise
+    except FileNotFoundError as e:
+        return 127, str(e)
+
+
+def tail(text, n=25):
+    lines = [l for l in text.replace("\r", "\n").splitlines() if l.strip()]
+    return "\n".join(lines[-n:])
+
+
+# ------------------------------------------------------------------ changed files
+def changed_files(root, base):
+    def git(*a):
+        rc, out = sh(["git", *a], root, 60)
+        return out.splitlines() if rc == 0 else None
+
+    has_head = git("rev-parse", "--verify", "-q", base) is not None
+    files = set(git("ls-files", "--others", "--exclude-standard") or [])
+    if has_head:
+        files |= set(git("diff", "--name-only", "--diff-filter=d", base) or [])
+    else:
+        files |= set(git("ls-files") or [])
+        if not files:  # not a git repo at all
+            for dp, dns, fns in os.walk(root):
+                dns[:] = [d for d in dns if d not in IGNORED_DIRS and not d.startswith(".")]
+                files |= {os.path.relpath(os.path.join(dp, f), root) for f in fns}
+    return sorted(f for f in files if (root / f).is_file()
+                  and not set(Path(f).parts[:-1]) & IGNORED_DIRS)
+
+
+def changed_ranges(root, base, rel):
+    """Changed line ranges [(first, last)] of a file since base; None means the whole file."""
+    if sh(["git", "ls-files", "--error-unmatch", "--", rel], root, 60)[0] != 0:
+        return None  # untracked
+    rc, out = sh(["git", "diff", "--no-ext-diff", "--no-color", "-U0", base, "--", rel], root, 60)
+    if rc != 0 or re.search(r"[*?\[\]{}()!]", rel):  # Stryker can't combine ranges with globs
+        return None
+    total = len((root / rel).read_text(errors="replace").splitlines())
+    ranges = []
+    for m in re.finditer(r"^@@ -\S+ \+(\d+)(?:,(\d+))? @@", out, re.M):
+        a, n = int(m[1]), int(m[2] or 1)
+        lo, hi = (a, a + n - 1) if n else (a, a + 1)  # pure deletion: the lines around it
+        lo, hi = max(1, lo), min(total, hi)
+        if lo > hi:
+            continue
+        if ranges and lo <= ranges[-1][1] + 1:
+            ranges[-1] = (ranges[-1][0], max(hi, ranges[-1][1]))
+        else:
+            ranges.append((lo, hi))
+    return ranges
+
+
+def fingerprint(root):
+    """Hash of every project file a mutation result can depend on."""
+    h = hashlib.sha256()
+    for dp, dns, fns in os.walk(root):
+        dns[:] = sorted(d for d in dns if d not in IGNORED_DIRS and not d.startswith("."))
+        for f in sorted(fns):
+            q = Path(dp) / f
+            if q.is_file():
+                h.update(os.path.relpath(q, root).encode() + b"\0")
+                h.update(hashlib.sha256(q.read_bytes()).digest())
+    return h.hexdigest()
+
+
+def classify(rel):
+    if rel.endswith(".py"):
+        return None if PY_TEST.search(rel) else "python"
+    if rel.endswith(JS_EXT):
+        return None if JS_TEST.search(rel) else "js"
+    if rel.endswith(".rs"):
+        return "rust"
+    return None
+
+
+MANIFESTS = {"python": ("pyproject.toml", "setup.py", "setup.cfg"),
+             "js": ("package.json",), "rust": ("Cargo.toml",)}
+
+
+def project_dir(root, rel, lang):
+    d = (root / rel).parent
+    while True:
+        if any((d / m).exists() for m in MANIFESTS[lang]):
+            return d
+        if d == root or d.parent == d:
+            return root
+        d = d.parent
+
+
+def load_equivalent(path):
+    if not path or not Path(path).is_file():
+        return set()
+    return {l.split("#", 1)[0].strip() for l in Path(path).read_text().splitlines()} - {""}
+
+
+def src_line(path, line):
+    try:
+        return Path(path).read_text(errors="replace").splitlines()[line - 1].strip()
+    except Exception:
+        return ""
+
+
+# ------------------------------------------------------------------ adapters
+def copy_project(pdir, tmp):
+    """Copy the project to a temp dir, symlinking heavy dependency dirs instead of copying them."""
+    dest = Path(tmp) / "proj"
+    links = [d for d in ("node_modules", ".venv", "venv") if (pdir / d).exists()]
+    shutil.copytree(pdir, dest, symlinks=True, ignore=shutil.ignore_patterns(
+        ".git", "mutants", ".stryker-tmp", ".factory", "target", "__pycache__", *links))
+    for d in links:
+        os.symlink(pdir / d, dest / d)
+    return dest
+
+
+def run_python(pdir, files, args, tmp):
+    work = copy_project(pdir, tmp)
+    rels = [str(Path(f).relative_to(pdir)) for f in files]
+    # Top-level source dirs to give mutmut (it copies them into ./mutants), and module globs to
+    # restrict the run to the changed modules.
+    src_paths, globs = set(), []
+    for r in rels:
+        parts = Path(r).with_suffix("").parts
+        if parts[0] == "src" and len(parts) > 1:
+            src_paths.add("src")
+            parts = parts[1:]
+        else:
+            src_paths.add(parts[0] if len(parts) > 1 else r)
+        mod = ".".join(parts[:-1] if parts[-1] == "__init__" else parts)
+        globs.append(f"{mod}.*")
+    py = work / "pyproject.toml"
+    cfg = py.read_text() if py.exists() else ""
+    line = "source_paths = " + json.dumps(sorted(src_paths))
+    if re.search(r"(?m)^\[tool\.mutmut\]\s*$", cfg):
+        # Replace any existing source_paths / paths_to_mutate (also multi-line arrays).
+        cfg = re.sub(r"(?ms)^(source_paths|paths_to_mutate)\s*=\s*\[.*?\]\s*$\n?", "", cfg)
+        cfg = re.sub(r"(?m)^(source_paths|paths_to_mutate)\s*=.*$\n?", "", cfg)
+        cfg = re.sub(r"(?m)^\[tool\.mutmut\]\s*$", "[tool.mutmut]\n" + line, cfg, count=1)
+    else:
+        cfg += f"\n\n[tool.mutmut]\n{line}\n"
+    py.write_text(cfg)
+
+    if (pdir / ".venv/bin/mutmut").exists():
+        base = [str(pdir / ".venv/bin/mutmut")]
+    elif (pdir / "uv.lock").exists() and shutil.which("uv"):
+        base = ["uv", "run", "--no-sync", "--with", "mutmut", "mutmut"]
+    elif shutil.which("uvx"):
+        base = ["uvx", "--with", "pytest", "mutmut"]
+    else:
+        return {"error": "mutmut not available: install uv (recommended) or add mutmut to the "
+                         "project's dev dependencies."}
+    rc, out = sh(base + ["run", *globs], work, args.timeout)
+    if rc != 0 and "mutation testing" not in out.lower():
+        return {"error": "mutmut run failed:\n" + tail(out)}
+    rc, out = sh(base + ["results", "--all", "true"], work, 300)
+    mutants = []
+    for name, status in re.findall(r"^\s*(\S+__mutmut_\d+):\s*(.+?)\s*$", out, re.M):
+        if not any(re.fullmatch(g.replace(".", r"\.").replace("*", ".*"), name) for g in globs):
+            continue
+        status = {"killed": "killed", "survived": "survived", "timeout": "timeout",
+                  "no tests": "no_coverage"}.get(status, status.replace(" ", "_"))
+        m = {"id": name, "status": status, "tool": "mutmut"}
+        if status in ("survived", "no_coverage"):
+            _, diff = sh(base + ["show", name], work, 120)
+            fm = re.search(r"^\+\+\+ (\S+)", diff, re.M)
+            hunk = re.search(r"^@@ -(\d+)", diff, re.M)
+            minus = [l[1:].strip() for l in diff.splitlines() if l.startswith("-") and not l.startswith("---")]
+            plus = [l[1:].strip() for l in diff.splitlines() if l.startswith("+") and not l.startswith("+++")]
+            if hunk:  # line of the first changed line inside the hunk
+                n = int(hunk.group(1))
+                for l in diff[hunk.end():].splitlines()[1:]:
+                    if l.startswith(("-", "+")):
+                        break
+                    n += 1
+                m["line"] = n
+            m["file"] = str(Path(pdir.relative_to(args.root)) / fm.group(1)) if fm else ""
+            m["original"] = " | ".join(minus)
+            m["mutated"] = " | ".join(plus)
+        mutants.append(m)
+    return {"mutants": mutants}
+
+
+STRYKER_RUNNERS = ("vitest", "jest", "mocha", "karma", "jasmine")  # official runner plugins
+
+
+def js_profile(pdir):
+    """What Stryker setup a JS/TS project has, and what would make it optimal."""
+    pkg = json.loads((pdir / "package.json").read_text())
+    deps = {**pkg.get("dependencies", {}), **pkg.get("devDependencies", {})}
+    framework = next((r for r in STRYKER_RUNNERS if r in deps), None)
+    runner = next((r for r in STRYKER_RUNNERS if f"@stryker-mutator/{r}-runner" in deps), None)
+    local = pdir / "node_modules/.bin/stryker"
+    has_core = "@stryker-mutator/core" in deps
+    uses_ts = "typescript" in deps
+    has_checker = "@stryker-mutator/typescript-checker" in deps
+    pm = ("pnpm add -D" if (pdir / "pnpm-lock.yaml").exists() else
+          "yarn add -D" if (pdir / "yarn.lock").exists() else
+          "bun add -d" if any((pdir / f).exists() for f in ("bun.lockb", "bun.lock")) else
+          "npm install --save-dev")
+    missing = []
+    if framework:
+        if not has_core:
+            missing.append("@stryker-mutator/core")
+        if runner != framework:
+            missing.append(f"@stryker-mutator/{framework}-runner")
+        if uses_ts and not has_checker:
+            missing.append("@stryker-mutator/typescript-checker")
+    optimal = bool(runner and has_core and local.exists())
+    if optimal:
+        mode = f"optimal: local Stryker + {runner} runner (per-test coverage)"
+    elif framework and not missing:
+        mode = "fallback: packages are declared but not installed (run the package manager install)"
+    elif framework:
+        mode = f"fallback: generic command runner; {framework} has an official Stryker plugin"
+    else:
+        mode = ("fallback: generic command runner; the test framework has no official Stryker "
+                "plugin (node:test, ava, tap, ...), so this is the best available")
+    return {"pkg": pkg, "deps": deps, "framework": framework, "runner": runner, "local": local,
+            "optimal": optimal, "mode": mode, "missing": missing,
+            "install": f"{pm} {' '.join(missing)}" if missing else None,
+            "has_checker": has_checker and uses_ts}
+
+
+CACHE_VERSION = b"3"  # bump when a change here makes old Stryker results invalid
+BATCH_LINES = 350  # lines to mutate per Stryker run; a batch that times out loses only itself
+
+
+def log(msg):
+    print(f"[factory-mutate] {msg}", file=sys.stderr, flush=True)
+
+
+def js_concurrency(reserve_mb=1000, per_runner_mb=600):
+    """Test runners that fit in the CPUs (leaving one free) and in the available memory."""
+    n = max(1, (os.cpu_count() or 2) - 1)
+    try:
+        avail = int(re.search(r"MemAvailable:\s+(\d+)", Path("/proc/meminfo").read_text())[1]) // 1024
+        n = min(n, max(1, (avail - reserve_mb) // per_runner_mb))
+    except (OSError, TypeError):
+        pass
+    return n
+
+
+def js_batches(files, ranges):
+    batches, size = [], 0
+    for f in sorted(files):
+        rs = ranges.get(f)
+        n = (len(Path(f).read_text(errors="replace").splitlines()) if rs is None
+             else sum(b - a + 1 for a, b in rs))
+        if not batches or size + n > BATCH_LINES:
+            batches.append([])
+            size = 0
+        batches[-1].append(f)
+        size += n
+    return batches
+
+
+def js_inert_exts(pdir):
+    """Extensions whose files can't affect the tests: Markdown, and CSS when Vitest has css: false.
+    Conservative: kept in the cache key if any code names such a file other than by plain import."""
+    files = []
+    for dp, dns, fns in os.walk(pdir):
+        dns[:] = [d for d in dns if d not in IGNORED_DIRS and not d.startswith(".")]
+        files += [Path(dp) / f for f in fns]
+    configs = [f.read_text(errors="replace") for f in files
+               if f.parent == pdir and re.match(r"vite(st)?\.config\.", f.name)]
+    inert = {".md"}
+    if any(re.search(r"\bcss\s*:\s*false\b", c) for c in configs):
+        inert.add(".css")
+    names = {e: {f.name for f in files if f.suffix == e} for e in inert}
+    for f in files:
+        if f.suffix not in JS_EXT:
+            continue
+        text = f.read_text(errors="replace")
+        # Plain side-effect imports of CSS are emptied by css: false.
+        text = re.sub(r"^\s*import\s+['\"][^'\"?]+\.css['\"];?", "", text, flags=re.M)
+        for e in list(inert):
+            for m in re.finditer(r"([\w.*{},\[\]$-]*)" + re.escape(e) + r"\b(\?)?", text):
+                name = m[1] + e
+                if m[2] or name in names[e] or not m[1] or re.search(r"[*{}$]", m[1]):
+                    inert.discard(e)
+                    break
+    return inert
+
+
+def js_cache_dir(pdir):
+    """Incremental results, valid only while everything that can affect the tests, except the test
+    files themselves, is unchanged.
+    (Stryker itself detects edited tests, but not edited dependencies, config or helpers.)"""
+    h = hashlib.sha256(CACHE_VERSION)
+    inert = js_inert_exts(pdir)
+    for dp, dns, fns in os.walk(pdir):
+        dns[:] = sorted(d for d in dns if d not in IGNORED_DIRS and not d.startswith("."))
+        for f in sorted(fns):
+            if Path(f).suffix not in inert and not re.search(r"\.(test|spec)\.[cm]?[jt]sx?$", f):
+                h.update(os.path.relpath(os.path.join(dp, f), pdir).encode() + b"\0")
+                h.update((Path(dp) / f).read_bytes())
+    proj = hashlib.sha256(str(pdir).encode()).hexdigest()[:12]
+    base = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "factory-mutate" / proj
+    key = h.hexdigest()[:16]
+    for old in (base.iterdir() if base.exists() else []):
+        if old.name != key:
+            shutil.rmtree(old, ignore_errors=True)
+    (base / key).mkdir(parents=True, exist_ok=True)
+    return base / key
+
+
+def test_hashes(pdir):
+    out = {}
+    for dp, dns, fns in os.walk(pdir):
+        dns[:] = [d for d in dns if d not in IGNORED_DIRS and not d.startswith(".")]
+        for f in fns:
+            if re.search(r"\.(test|spec)\.[cm]?[jt]sx?$", f):
+                q = Path(dp) / f
+                out[os.path.relpath(q, pdir)] = hashlib.sha256(q.read_bytes()).hexdigest()
+    return out
+
+
+def prune_incremental(inc, hashes):
+    """Keep only results the current tests still justify. Stryker can't tell an edited Vitest test
+    from an unchanged one (no source positions) and doesn't rerun static mutants for new tests.
+    So: a kill stays only if its killing test's file is unchanged; anything else (survived, no
+    coverage, timeout...) stays only if no test file changed at all."""
+    side = inc.with_suffix(".tests")
+    try:
+        old, data = json.loads(side.read_text()), json.loads(inc.read_text())
+        owner = {t["id"]: f for f, d in data["testFiles"].items() for t in d["tests"]}
+        for d in data["files"].values():
+            d["mutants"] = [m for m in d["mutants"] if old == hashes or (
+                m["status"] == "Killed" and m.get("killedBy") and all(
+                    owner.get(t) in hashes and old.get(owner[t]) == hashes[owner[t]]
+                    for t in m["killedBy"]))]
+        inc.write_text(json.dumps(data))
+    except (OSError, ValueError, KeyError, TypeError):
+        inc.unlink(missing_ok=True)
+    side.unlink(missing_ok=True)  # rewritten once the batch succeeds
+
+
+def run_js(pdir, files, args, tmp):
+    prof = js_profile(pdir)
+    if prof["optimal"]:
+        base = {"testRunner": prof["runner"], "coverageAnalysis": "perTest"}
+        cmd = [str(prof["local"]), "run"]
+    else:
+        if "test" not in prof["pkg"].get("scripts", {}):
+            return {"error": "package.json has no \"test\" script; Stryker's command runner needs one."}
+        base = {"testRunner": "command", "commandRunner": {"command": "npm test"},
+                "coverageAnalysis": "off"}
+        cmd = ([str(prof["local"]), "run"] if prof["local"].exists()
+               else ["npx", "--yes", "@stryker-mutator/core@10", "run"])
+    status_map = {"Killed": "killed", "Survived": "survived", "NoCoverage": "no_coverage",
+                  "Timeout": "timeout", "CompileError": "invalid", "RuntimeError": "invalid",
+                  "Ignored": "ignored", "Pending": "ignored"}
+
+    def stryker(name, mutate, **extra):
+        report = Path(tmp) / f"report-{name}.json"
+        conf = {**base, "mutate": mutate, "reporters": ["json"],
+                "jsonReporter": {"fileName": str(report)},
+                "tempDirName": str(Path(tmp) / f"stryker-{name}"), "cleanTempDir": "always",
+                "timeoutMS": 10000, "concurrency": js_concurrency(), **extra}
+        cfile = Path(tmp) / f"stryker-{name}.json"
+        cfile.write_text(json.dumps(conf))
+        rc, out = sh(cmd + [str(cfile)], pdir, args.timeout, grace=20)
+        if rc == 124 or not report.exists():
+            return None, tail(out)
+        found = []
+        for f, d in json.loads(report.read_text()).get("files", {}).items():
+            relf = os.path.relpath((pdir / f).resolve(), args.root)
+            for m in d.get("mutants", []):
+                line, end = m["location"]["start"]["line"], m["location"]["end"]
+                found.append({
+                    "id": f"{relf}:{line}:{m['location']['start']['column']}-{end['line']}:"
+                          f"{end['column']}:{m['mutatorName']}:{m.get('replacement', '')}",
+                    "status": status_map.get(m["status"], m["status"].lower()), "tool": "stryker",
+                    "file": relf, "line": line, "col": m["location"]["start"]["column"],
+                    "end_line": end["line"], "end_col": end["column"], "mutator": m["mutatorName"],
+                    "original": src_line(pdir / f, line), "mutated": m.get("replacement", "")})
+        return found, None
+
+    cache, mutants, errors = js_cache_dir(pdir), [], []
+    ranges = {f: None if args.all_lines else
+              changed_ranges(args.root, args.base, os.path.relpath(f, args.root)) for f in files}
+    files = [f for f in files if ranges[f] != []]  # [] = only a mode change or an emptied file
+    batches = js_batches(files, ranges)
+    for i, batch in enumerate(batches, 1):
+        rels = [str(Path(f).relative_to(pdir)) for f in batch]
+        mutate = [s for f, r in zip(batch, rels) for s in (
+            [r] if ranges[f] is None else [f"{r}:{a}-{b}" for a, b in ranges[f]])]
+        inc = cache / (hashlib.sha256("\n".join(mutate).encode()).hexdigest()[:16] + ".json")
+        log(f"batch {i}/{len(batches)}: {', '.join(mutate)}")
+        hashes = test_hashes(pdir)
+        prune_incremental(inc, hashes)
+        found, err = stryker(f"batch{i}", mutate, incremental=True, incrementalFile=str(inc))
+        if inc.exists():  # also after a failure: what was saved is valid for these tests
+            inc.with_suffix(".tests").write_text(json.dumps(hashes))
+        if err is not None:
+            errors.append(f"batch {i}/{len(batches)} ({', '.join(rels)}) failed:\n{err}")
+            log(f"batch {i}/{len(batches)} FAILED")
+            continue
+        # Incremental reports can carry mutants of other files; keep only this batch's.
+        mine = {os.path.relpath(f, args.root) for f in batch}
+        found = [m for m in found if m["file"] in mine]
+        mutants += found
+        log(f"batch {i}/{len(batches)} done: {len(found)} mutants, "
+            f"{sum(m['status'] in ('survived', 'no_coverage') for m in found)} not killed")
+
+    # Type-check only the survivors, to drop mutants that don't compile (Stryker's own checker is
+    # many times slower). Killed mutants aren't checked: the score can come out slightly high.
+    alive = [m for m in mutants if m["status"] in ("survived", "no_coverage")
+             and m["file"].endswith((".ts", ".tsx", ".mts", ".cts"))]
+    if alive and (pdir / "node_modules/typescript").exists() and (pdir / "tsconfig.json").exists():
+        log(f"type-checking {len(alive)} survivor(s)")
+        payload = json.dumps([{**m, "file": os.path.relpath(args.root / m["file"], pdir)} for m in alive])
+        try:
+            helper = Path(__file__).resolve().parent / "factory-mutate-tsc.cjs"
+            p = subprocess.run(["node", str(helper), str(pdir)], input=payload, text=True,
+                               capture_output=True, timeout=args.timeout)
+            if p.stderr.strip():
+                log(tail(p.stderr))
+            invalid = set(json.loads(p.stdout))
+        except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+            log(f"survivor type-check failed ({type(e).__name__}); survivors kept as they are")
+            invalid = set()
+        for m in alive:
+            if m["id"] in invalid:
+                m["status"] = "invalid"
+        log(f"{len(invalid)} survivor(s) dropped: they don't compile")
+    res = {"mutants": mutants}
+    if errors:
+        res["error"] = "\n".join(errors)
+    return res
+
+
+def run_rust(pdir, files, args, tmp):
+    if not shutil.which("cargo-mutants") and sh(["cargo", "mutants", "--version"], pdir, 60)[0] != 0:
+        return {"error": "cargo-mutants is not installed. Install it once with: "
+                         "cargo install cargo-mutants --locked"}
+    rels = [str(Path(f).relative_to(pdir)) for f in files]
+    out_dir = Path(tmp) / "cargo-mutants"
+    cmd = ["cargo", "mutants", "--output", str(out_dir),
+           "--timeout", str(min(args.timeout, 300))]
+    for r in rels:
+        cmd += ["--file", r]
+    rc, out = sh(cmd, pdir, args.timeout)
+    res = out_dir / "mutants.out"
+    if not res.exists():
+        return {"error": "cargo-mutants failed:\n" + tail(out)}
+    mutants = []
+    for fname, status in (("caught.txt", "killed"), ("missed.txt", "survived"),
+                          ("timeout.txt", "timeout"), ("unviable.txt", "invalid")):
+        p = res / fname
+        for l in (p.read_text().splitlines() if p.exists() else []):
+            if not l.strip():
+                continue
+            mm = re.match(r"^(.+?):(\d+)(?::\d+)?:\s*(.*)$", l)
+            f, line, desc = (mm.group(1), int(mm.group(2)), mm.group(3)) if mm else ("", 0, l)
+            relf = os.path.relpath((pdir / f).resolve(), args.root) if f else ""
+            mutants.append({"id": l.strip(), "status": status, "tool": "cargo-mutants",
+                            "file": relf, "line": line, "original": src_line(pdir / f, line) if f else "",
+                            "mutated": desc})
+    return {"mutants": mutants}
+
+
+ADAPTERS = {"python": ("mutmut", run_python), "js": ("Stryker", run_js),
+            "rust": ("cargo-mutants", run_rust)}
+
+
+# ------------------------------------------------------------------ doctor
+def doctor(root, args):
+    """Report, per project in the repo, which mutation tool would run and how to make it optimal."""
+    projects = []
+    for dp, dns, fns in os.walk(root):
+        dns[:] = sorted(d for d in dns if d not in IGNORED_DIRS and not d.startswith("."))
+        d = Path(dp)
+        if "package.json" in fns:
+            projects.append(("js", d))
+        if {"pyproject.toml", "setup.py", "setup.cfg"} & set(fns):
+            projects.append(("python", d))
+        if "Cargo.toml" in fns:
+            projects.append(("rust", d))
+    print("# Mutation tooling doctor\n")
+    out, actions = [], 0
+    for lang, d in projects:
+        label = os.path.relpath(d, root)
+        if lang == "js":
+            try:
+                p = js_profile(d)
+            except (ValueError, OSError) as e:
+                p = {"mode": f"error reading package.json: {e}", "optimal": False, "install": None}
+            entry = {"stack": "js/ts", "dir": label, "tool": "Stryker", "optimal": p["optimal"],
+                     "mode": p["mode"], "install": p["install"], "scope": "project devDependencies"}
+        elif lang == "python":
+            via = ("project .venv" if (d / ".venv/bin/mutmut").exists() else
+                   "uv run --with mutmut" if (d / "uv.lock").exists() and shutil.which("uv") else
+                   "uvx (ephemeral)" if shutil.which("uvx") else None)
+            entry = {"stack": "python", "dir": label, "tool": "mutmut", "optimal": bool(via),
+                     "mode": f"ready via {via}" if via else "missing: neither uv nor mutmut available",
+                     "install": None if via else "install uv (https://docs.astral.sh/uv/) or add mutmut "
+                                                 "to the project's dev dependencies",
+                     "scope": "machine (user)" if not via else None}
+        else:
+            ok = bool(shutil.which("cargo-mutants"))
+            entry = {"stack": "rust", "dir": label, "tool": "cargo-mutants", "optimal": ok,
+                     "mode": "ready" if ok else "missing: cargo-mutants is not installed",
+                     "install": None if ok else "cargo install cargo-mutants --locked",
+                     "scope": "machine (user)"}
+        out.append(entry)
+        actions += bool(entry["install"])
+        print(f"- **{entry['stack']} · {label}** ({entry['tool']}): {entry['mode']}")
+        if entry["install"]:
+            print(f"  RECOMMENDED ({entry['scope']}): `{entry['install']}`")
+    if not projects:
+        print("No supported project manifests found (package.json, pyproject.toml/setup.py, Cargo.toml).")
+    if args.json:
+        Path(args.json).write_text(json.dumps(out, indent=2))
+    print(f"\nDOCTOR: {'ACTION RECOMMENDED' if actions else 'OK'}")
+    return 0
+
+
+# ------------------------------------------------------------------ main
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--base")
+    ap.add_argument("--files", nargs="+")
+    ap.add_argument("--min-score", type=float)
+    ap.add_argument("--equivalent")
+    ap.add_argument("--timeout", type=int, default=1200)
+    ap.add_argument("--json")
+    ap.add_argument("--root")
+    ap.add_argument("--doctor", action="store_true")
+    ap.add_argument("--all-lines", action="store_true")
+    ap.add_argument("--rescore")
+    args = ap.parse_args()
+    if args.files and not args.base:
+        args.all_lines = True
+    args.base = args.base or "HEAD"
+
+    if args.root:
+        root = Path(args.root).resolve()
+    else:
+        rc, out = sh(["git", "rev-parse", "--show-toplevel"], os.getcwd(), 30)
+        root = Path(out.strip() if rc == 0 else os.getcwd()).resolve()
+    args.root = root
+    if args.doctor:
+        return doctor(root, args)
+    eq_file = args.equivalent or (root / ".factory/mutation-equivalent.txt")
+    equivalent = load_equivalent(eq_file)
+
+    if args.rescore:
+        return rescore(root, args, equivalent)
+    args.min_score = 80.0 if args.min_score is None else args.min_score
+    before = fingerprint(root)
+
+    candidates = args.files or changed_files(root, args.base)
+    groups = {}
+    for rel in candidates:
+        rel = os.path.relpath((Path(os.getcwd()) / rel).resolve(), root) if args.files else rel
+        lang = classify(rel)
+        if lang:
+            groups.setdefault((lang, project_dir(root, rel, lang)), []).append(root / rel)
+
+    print("# Mutation testing report\n")
+    if not groups:
+        print("No changed source files to mutate (tests, docs and config are skipped).\n")
+        print("RESULT: SKIPPED")
+        return 0
+
+    result = {"min_score": args.min_score, "fingerprint": before, "groups": [], "errors": []}
+    totals, survivors = new_totals(), []
+    for (lang, pdir), files in sorted(groups.items(), key=lambda g: str(g[0][1])):
+        tool, fn = ADAPTERS[lang]
+        label = os.path.relpath(pdir, root)
+        print(f"## {tool} · {label}  ({len(files)} file(s))")
+        if lang == "js":
+            try:
+                prof = js_profile(pdir)
+                print(f"Mode: {prof['mode']}")
+                if prof["install"]:
+                    print(f"HINT: `{prof['install']}` would make this faster and more precise "
+                          "(see `factory-mutate --doctor`).")
+            except (ValueError, OSError):
+                pass
+        with tempfile.TemporaryDirectory(prefix="factory-mutate-") as tmp:
+            try:
+                res = fn(pdir, files, args, tmp)
+            except Exception as e:  # keep the report usable even if one adapter breaks
+                res = {"error": f"{type(e).__name__}: {e}"}
+        if "error" in res:
+            print(f"ERROR: {res['error']}\n")
+            result["errors"].append({"tool": tool, "dir": label, "error": res["error"]})
+            if not res.get("mutants"):
+                continue
+            print("The counts below cover only the batches that finished.")
+        counts = tally(res["mutants"], equivalent, totals, survivors)
+        result["groups"].append({"tool": tool, "dir": label, "files": [os.path.relpath(f, root) for f in files],
+                                 "counts": counts, "mutants": res["mutants"]})
+
+    return finish(result, totals, survivors, args)
+
+
+def new_totals():
+    return {"killed": 0, "survived": 0, "timeout": 0, "no_coverage": 0, "equivalent": 0}
+
+
+def tally(mutants, equivalent, totals, survivors):
+    counts = new_totals()
+    for m in mutants:
+        st = m["status"]
+        if st in ("survived", "no_coverage") and m["id"] in equivalent:
+            counts["equivalent"] += 1
+            continue
+        if st in counts:
+            counts[st] += 1
+        if st in ("survived", "no_coverage"):
+            survivors.append(m)
+    for k in totals:
+        totals[k] += counts[k]
+    print(", ".join(f"{k}: {v}" for k, v in counts.items()) + "\n")
+    return counts
+
+
+def rescore(root, args, equivalent):
+    print("# Mutation testing report (rescored, no mutants run)\n")
+    try:
+        result = json.loads(Path(args.rescore).read_text())
+        groups, stored = result["groups"], result["fingerprint"]
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        print(f"ERROR: can't use {args.rescore} ({type(e).__name__}: {e}). Run the tool normally.")
+        print("RESULT: ERROR")
+        return 2
+    if stored != fingerprint(root):
+        print("ERROR: the project changed since that report. Run the tool normally.")
+        print("RESULT: ERROR")
+        return 2
+    if args.min_score is None:
+        args.min_score = result["min_score"]
+    result["min_score"] = args.min_score
+    totals, survivors = new_totals(), []
+    for g in groups:
+        print(f"## {g['tool']} · {g['dir']}  ({len(g['files'])} file(s))")
+        g["counts"] = tally(g["mutants"], equivalent, totals, survivors)
+    for e in result.get("errors", []):
+        print(f"ERROR: {e['error']}\n")
+    return finish(result, totals, survivors, args)
+
+
+def finish(result, totals, survivors, args):
+    scored = totals["killed"] + totals["timeout"] + totals["survived"] + totals["no_coverage"]
+    score = 100.0 * (totals["killed"] + totals["timeout"]) / scored if scored else 100.0
+    result.update({"totals": totals, "score": round(score, 1), "survivors": survivors})
+
+    if result["errors"]:
+        print("INCOMPLETE: some runs failed, so this score covers only what finished.")
+        if not scored:
+            result["score"] = None
+    print(f"## Score: {f'{score:.1f}%' if scored else 'n/a'} (threshold {args.min_score:g}%)")
+    print("killed + timeout / (killed + timeout + survived + no coverage); "
+          f"{totals['equivalent']} mutant(s) excluded as equivalent.\n")
+    if survivors:
+        print("## Surviving mutants (tests didn't detect these changes)")
+        for m in survivors:
+            where = f"{m.get('file', '')}:{m.get('line', '?')}"
+            kind = f" [{m['mutator']}]" if m.get("mutator") else ""
+            tag = " (NO TEST COVERS THIS CODE)" if m["status"] == "no_coverage" else ""
+            print(f"- {where}{kind}{tag}\n  original: `{m.get('original', '')}`\n"
+                  f"  mutated:  `{m.get('mutated', '')}`\n  id: `{m['id']}`")
+        print()
+
+    if args.json:
+        Path(args.json).write_text(json.dumps(result, indent=2))
+    if result["errors"]:
+        status, code = "ERROR", 2
+    elif score < args.min_score:
+        status, code = "FAIL", 1
+    else:
+        status, code = "PASS", 0
+    print(f"RESULT: {status}")
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

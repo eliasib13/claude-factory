@@ -1,0 +1,222 @@
+#!/usr/bin/env node
+/* factory-browser-check: load a built web app in real Chromium and report what unit tests can't see.
+
+Usage (from the project root, after the production build):
+  factory-browser-check --serve "npx vite preview --port {port} --strictPort" [--out /tmp/dir]
+                        [--path /] [--wait-for CSS] [--settle MS] [--geo LAT,LON] [--script FILE]
+  factory-browser-check --url http://localhost:4173 ...      (server already running)
+
+It opens the page at phone, small phone, landscape and desktop sizes (with and without location
+permission when --geo is given) and reports, per view:
+  - page exceptions, console errors, failed same-origin requests
+  - horizontal overflow
+  - controls (buttons, links, inputs) that are covered by something else or off-screen
+  - visible map/canvas containers that are mostly outside the viewport
+  - with a service worker: whether an offline reload after ONE visit still renders
+--script FILE: an ES module exporting `default async ({page, context, check, shot})` with
+app-specific steps; `check(name, condition, detail)` records a result.
+Screenshots and report.json go to --out (default: a new /tmp directory). LOOK AT the screenshots:
+the checks can't judge whether a page looks right.
+
+The last line is `RESULT: PASS | FAIL | ERROR`. Exit codes: 0, 1, 2.
+Needs Chromium (or Chrome/Brave) and playwright-core, which is kept in ~/.cache/factory-browser:
+  npm install --prefix ~/.cache/factory-browser playwright-core --ignore-scripts
+*/
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const net = require('net');
+const { spawn } = require('child_process');
+const { createRequire } = require('module');
+const { pathToFileURL } = require('url');
+
+const args = {};
+for (let i = 2; i < process.argv.length; i++) {
+  if (process.argv[i] === '--help') { console.log(fs.readFileSync(__filename, 'utf8').split('*/')[0]); process.exit(0); }
+  if (!process.argv[i].startsWith('--') || i + 1 >= process.argv.length) fail(`bad argument ${process.argv[i]}`);
+  args[process.argv[i].slice(2)] = process.argv[++i];
+}
+let server = null;
+function fail(msg) {
+  console.log(`ERROR: ${msg}\nRESULT: ERROR`);
+  stop();
+  process.exit(2);
+}
+function stop() {
+  if (server) { try { process.kill(-server.pid, 'SIGTERM'); } catch { /* already gone */ } server = null; }
+}
+process.on('SIGINT', () => { stop(); process.exit(2); });
+process.on('SIGTERM', () => { stop(); process.exit(2); });
+const freePort = () => new Promise((res) => {
+  const s = net.createServer().listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => res(port)); });
+});
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Runs in the page: find layout problems.
+function inspect() {
+  const out = { overflow: null, covered: [], offscreen: [], maps: [], textLength: document.body.innerText.trim().length };
+  if (document.documentElement.scrollWidth > innerWidth + 1) {
+    out.overflow = `${document.documentElement.scrollWidth}px wide in a ${innerWidth}px viewport`;
+  }
+  const name = (e) => `${e.tagName.toLowerCase()}${e.className && typeof e.className === 'string' ? '.' + e.className.trim().split(/\s+/).join('.') : ''}`
+    + ` "${(e.getAttribute('aria-label') || e.innerText || e.title || '').replace(/\s+/g, ' ').trim().slice(0, 30)}"`;
+  const scrollable = (e) => { // inside a scroller, off-screen or clipped is normal
+    for (let p = e.parentElement; p && p !== document.body; p = p.parentElement) {
+      const s = getComputedStyle(p);
+      if (/(auto|scroll)/.test(s.overflowX + s.overflowY)) return p;
+    }
+    return null;
+  };
+  for (const e of document.querySelectorAll('button, a[href], input, select, textarea, [role=button]')) {
+    if (e.closest('.leaflet-pane, [data-browser-check-ignore]')) continue; // map pins may overlap
+    const s = getComputedStyle(e);
+    const r = e.getBoundingClientRect();
+    if (s.visibility === 'hidden' || s.display === 'none' || s.pointerEvents === 'none' || r.width === 0 || r.height === 0) continue;
+    const x = r.x + r.width / 2, y = r.y + r.height / 2;
+    const scroller = scrollable(e);
+    if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) {
+      if (!scroller && s.position !== 'static') out.offscreen.push(name(e));
+      continue;
+    }
+    if (scroller) {
+      const c = scroller.getBoundingClientRect();
+      if (x < c.x || x > c.right || y < c.y || y > c.bottom) continue;
+    }
+    const top = document.elementFromPoint(x, y);
+    if (top && top !== e && !e.contains(top) && !top.contains(e)) out.covered.push(`${name(e)} under ${name(top)}`);
+  }
+  for (const e of document.querySelectorAll('canvas, .leaflet-container, .maplibregl-map, .mapboxgl-map')) {
+    const r = e.getBoundingClientRect();
+    if (r.width * r.height === 0 || e.closest('.leaflet-pane')) continue;
+    const w = Math.max(0, Math.min(r.right, innerWidth) - Math.max(r.x, 0));
+    const h = Math.max(0, Math.min(r.bottom, innerHeight) - Math.max(r.y, 0));
+    const visible = (w * h) / (r.width * r.height);
+    if (visible < 0.95) out.maps.push(`${name(e)}: only ${Math.round(visible * 100)}% inside the viewport`);
+    if (e.classList.contains('leaflet-container')) {
+      // Sample the map area: how much of it has a tile?
+      const tiles = [...e.querySelectorAll('.leaflet-tile-loaded')].map((t) => t.getBoundingClientRect());
+      let hit = 0, n = 0;
+      for (let i = 0; i < 10; i++) for (let j = 0; j < 10; j++) {
+        const px = Math.max(r.x, 0) + (w * (i + 0.5)) / 10, py = Math.max(r.y, 0) + (h * (j + 0.5)) / 10;
+        n++;
+        if (tiles.some((t) => px >= t.x && px <= t.right && py >= t.y && py <= t.bottom)) hit++;
+      }
+      if (hit / n < 0.9) out.maps.push(`${name(e)}: only ${Math.round((100 * hit) / n)}% covered by map tiles`);
+    }
+  }
+  return out;
+}
+
+(async () => {
+  let pw;
+  try {
+    pw = createRequire(path.join(os.homedir(), '.cache/factory-browser/'))('playwright-core');
+  } catch {
+    fail('playwright-core is missing. Install it with: npm install --prefix ~/.cache/factory-browser playwright-core --ignore-scripts');
+  }
+  const exe = ['chromium', 'google-chrome-stable', 'google-chrome', 'brave']
+    .flatMap((n) => (process.env.PATH || '').split(':').map((d) => path.join(d, n))).find((f) => fs.existsSync(f));
+  if (!exe) fail('no Chromium, Chrome or Brave found in PATH');
+  if (!args.serve && !args.url) fail('give --serve or --url');
+  const out = args.out || fs.mkdtempSync(path.join(os.tmpdir(), 'factory-browser-'));
+  fs.mkdirSync(out, { recursive: true });
+
+  let url = args.url;
+  if (args.serve) {
+    const port = await freePort();
+    const log = fs.openSync(path.join(out, 'server.log'), 'w');
+    server = spawn(args.serve.replaceAll('{port}', String(port)), { shell: true, detached: true, stdio: ['ignore', log, log] });
+    url = `http://localhost:${port}`;
+    let up = false;
+    for (let i = 0; i < 60 && !up; i++) {
+      await sleep(500);
+      up = await fetch(url).then(() => true, () => false);
+    }
+    if (!up) fail(`the server did not start; see ${out}/server.log`);
+  }
+  url = new URL(args.path || '/', url).href;
+  const settle = Number(args.settle || 3000);
+  const geo = args.geo ? { latitude: Number(args.geo.split(',')[0]), longitude: Number(args.geo.split(',')[1]), accuracy: 40 } : null;
+  const phone = { isMobile: true, hasTouch: true, deviceScaleFactor: 2 };
+  const views = [
+    ['phone', { viewport: { width: 390, height: 844 }, ...phone }, true],
+    ['small-phone', { viewport: { width: 320, height: 568 }, ...phone }, true],
+    ['landscape', { viewport: { width: 844, height: 390 }, ...phone }, true],
+    ['desktop', { viewport: { width: 1280, height: 800 } }, true],
+  ];
+  if (geo) views.push(['phone-no-location', { viewport: { width: 390, height: 844 }, ...phone }, false]);
+
+  const browser = await pw.chromium.launch({ executablePath: exe, headless: true });
+  const results = [];
+  const record = (view, check, ok, detail) => {
+    results.push({ view, check, ok: !!ok, detail });
+    console.log(`${ok ? 'ok  ' : 'FAIL'} ${view}: ${check}${detail && (!ok || detail !== true) ? ` (${typeof detail === 'string' ? detail : JSON.stringify(detail)})` : ''}`);
+  };
+  const open = async (opts, withGeo) => {
+    const context = await browser.newContext({ ...opts, ...(geo && withGeo ? { geolocation: geo, permissions: ['geolocation'] } : {}) });
+    const page = await context.newPage();
+    const problems = [];
+    page.on('pageerror', (e) => problems.push(`exception: ${e.message.slice(0, 200)}`));
+    page.on('console', (m) => m.type() === 'error' && problems.push(`console: ${m.text().slice(0, 200)}`));
+    page.on('requestfailed', (r) => {
+      if (new URL(r.url()).origin === new URL(url).origin) problems.push(`request failed: ${r.url()} ${r.failure()?.errorText}`);
+    });
+    await page.goto(url, { timeout: 30000 });
+    if (args['wait-for']) await page.waitForSelector(args['wait-for'], { timeout: 30000 });
+    await page.waitForTimeout(settle);
+    return { context, page, problems };
+  };
+  const layout = async (view, page) => {
+    const i = await page.evaluate(inspect);
+    record(view, 'page has content', i.textLength > 0);
+    record(view, 'no horizontal overflow', !i.overflow, i.overflow);
+    record(view, 'no covered controls', !i.covered.length, i.covered.slice(0, 5).join('; '));
+    record(view, 'no off-screen controls', !i.offscreen.length, i.offscreen.slice(0, 5).join('; '));
+    record(view, 'maps and canvases fill their area', !i.maps.length, i.maps.join('; '));
+  };
+  try {
+    for (const [view, opts, withGeo] of views) {
+      try {
+        const { context, page, problems } = await open(opts, withGeo);
+        await page.screenshot({ path: path.join(out, `${view}.png`) });
+        await layout(view, page);
+        record(view, 'no errors', !problems.length, [...new Set(problems)].slice(0, 5).join('; '));
+        if (view === 'phone' && await page.evaluate(() => 'serviceWorker' in navigator
+            && navigator.serviceWorker.getRegistration().then((r) => !!r))) {
+          await page.evaluate(() => Promise.race([navigator.serviceWorker.ready, new Promise((r) => setTimeout(r, 8000))]));
+          await page.waitForTimeout(1000);
+          await context.setOffline(true);
+          await page.reload({ timeout: 15000 }).catch(() => {});
+          await page.waitForTimeout(settle);
+          await page.screenshot({ path: path.join(out, 'phone-offline.png') });
+          record('phone-offline', 'renders after one visit', await page.evaluate(() => document.body.innerText.trim().length > 0).catch(() => false));
+          const i = await page.evaluate(inspect).catch(() => null);
+          const loaded = i && i.textLength > 0;
+          record('phone-offline', 'no covered controls', loaded && !i.covered.length, loaded ? i.covered.slice(0, 5).join('; ') : 'nothing rendered to check');
+        }
+        await context.close();
+      } catch (e) {
+        record(view, 'loads', false, e.message.split('\n')[0]);
+      }
+    }
+    if (args.script) {
+      const { context, page } = await open(views[0][1], true);
+      const shot = (n) => page.screenshot({ path: path.join(out, `script-${n}.png`) });
+      try {
+        const mod = await import(pathToFileURL(path.resolve(args.script)).href);
+        await mod.default({ page, context, shot, check: (n, ok, d) => record('script', n, ok, d) });
+      } catch (e) {
+        await shot('error').catch(() => {});
+        record('script', 'runs to the end', false, e.message.split('\n')[0]);
+      }
+      await context.close();
+    }
+  } finally {
+    await browser.close();
+    stop();
+  }
+  fs.writeFileSync(path.join(out, 'report.json'), JSON.stringify(results, null, 2));
+  const bad = results.filter((r) => !r.ok).length;
+  console.log(`\n${results.length - bad}/${results.length} checks passed. Screenshots to review: ${out}\nRESULT: ${bad ? 'FAIL' : 'PASS'}`);
+  process.exit(bad ? 1 : 0);
+})().catch((e) => fail(e.stack));
