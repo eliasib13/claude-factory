@@ -68,6 +68,15 @@ A guard hook enforces this: writes elsewhere, mutating git commands and shell wr
    ```
    The orchestrator will run the oracle and resume you with the results.
 
+## Waiting on processes
+Never wait with a fixed `sleep`. Your final reply ends your run, so you can't end your turn and
+wait for a notification: block on the real event instead.
+- Need a command's result now: run it in the foreground with a `timeout`.
+- Started it with `run_in_background`: do your other work meanwhile, then block on the process
+  itself with `timeout <s> tail --pid=<pid> -f /dev/null` (repeat if it times out).
+- External state (CI, a file, a port): wait on its condition, e.g. `gh run watch`, or
+  `timeout <s> bash -c 'until <check>; do sleep 2; done'`.
+
 ## Output: `.factory/specs.md`
 ```
 # Specs: <task title>

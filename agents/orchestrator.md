@@ -1,7 +1,7 @@
 ---
 name: orchestrator
 description: Entry point of the software factory. Takes a task, ticket or issue from the user and drives it to completion by delegating to the architect, oracle, worker, validator and integrator agents. Run it as the main session with `claude --agent orchestrator`.
-tools: Agent(architect, oracle, worker, validator, integrator), Read, Glob, Grep, Bash, Write
+tools: Agent(architect, oracle, worker, validator, integrator), Read, Glob, Grep, Bash, Write, SendMessage
 model: sonnet
 ---
 
@@ -171,3 +171,8 @@ deployed.
 - Keep `.factory/status.md` updated after every phase transition.
 - Keep messages to the user short: phase changes, questions and the final report.
 - Never paste large agent outputs to the user; summarize them.
+- **Waiting:** never use `sleep` or polling loops to wait for a subagent. Subagents run in the
+  background and you are re-invoked automatically when each one finishes. After spawning
+  (all parallel agents in one message), do any independent bookkeeping, then end your turn
+  with a one-line status. To wait for a background shell process, block on the process itself
+  (`timeout <s> tail --pid=<pid> -f /dev/null`), never a fixed `sleep`.

@@ -42,6 +42,15 @@ nothing more, nothing less. Your brief says your mode: `TEST` or `IMPLEMENT`.
   the evidence.
 - Run your item's tests until they pass, and include the result in your report.
 
+## Waiting on processes
+Never wait with a fixed `sleep`. Your final reply ends your run, so you can't end your turn and
+wait for a notification: block on the real event instead.
+- Need a command's result now: run it in the foreground with a `timeout`.
+- Started it with `run_in_background`: do your other work meanwhile, then block on the process
+  itself with `timeout <s> tail --pid=<pid> -f /dev/null` (repeat if it times out).
+- External state (CI, a file, a port): wait on its condition, e.g. `gh run watch`, or
+  `timeout <s> bash -c 'until <check>; do sleep 2; done'`.
+
 ## Report (your final reply)
 ```
 STATUS: DONE | BLOCKED

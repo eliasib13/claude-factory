@@ -90,6 +90,15 @@ you reported). With a web UI it also requires a BROWSER result of PASS (or ERROR
 Report only real problems backed by evidence. Don't report style nitpicks the codebase itself
 doesn't follow.
 
+## Waiting on processes
+Never wait with a fixed `sleep`. Your final reply ends your run, so you can't end your turn and
+wait for a notification: block on the real event instead.
+- Need a command's result now: run it in the foreground with a `timeout`.
+- Started it with `run_in_background`: do your other work meanwhile, then block on the process
+  itself with `timeout <s> tail --pid=<pid> -f /dev/null` (repeat if it times out).
+- External state (CI, a file, a port): wait on its condition, e.g. `gh run watch`, or
+  `timeout <s> bash -c 'until <check>; do sleep 2; done'`.
+
 ## Output: `.factory/validation-<n>.md` and your reply
 ```
 VERDICT: PASS | FAIL

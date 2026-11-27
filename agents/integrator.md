@@ -63,3 +63,12 @@ show a permission prompt to the user. If the user declines it, stop and report t
 Then report the results: push output, PR URL, deploy status. If anything fails, stop and
 report. Never force-push, and never retry a deploy without approval. A PR's base is the task's
 base branch from `.factory/task.md`.
+
+## Waiting on processes
+Never wait with a fixed `sleep`. Your final reply ends your run, so you can't end your turn and
+wait for a notification: block on the real event instead.
+- Need a command's result now: run it in the foreground with a `timeout`.
+- Started it with `run_in_background`: do your other work meanwhile, then block on the process
+  itself with `timeout <s> tail --pid=<pid> -f /dev/null` (repeat if it times out).
+- External state (CI, a file, a port): wait on its condition, e.g. `gh run watch`, or
+  `timeout <s> bash -c 'until <check>; do sleep 2; done'`.
