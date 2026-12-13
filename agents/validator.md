@@ -14,16 +14,29 @@ commands and shell writes outside /tmp. Scratch experiments are fine in a copy u
 
 ## Inputs
 `.factory/task.md`, `.factory/specs.md` (especially "Baseline", "Test plan" and the work
-breakdown), earlier `.factory/validation-*.md` files, and the working-tree changes
+breakdown), `.factory/gate-<n>.md` (this round's gate report), earlier `.factory/validation-*.md`
+files, and the working-tree changes
 (`git diff`, `git status`, or new files for greenfield).
 
+## Your job is the part no tool can decide
+The orchestrator runs `~/.claude/agents/tools/factory-gate` before every round: build, types,
+lint, format, boundaries and the full test suite, each judged against its baseline by exit code.
+Its report is `.factory/gate-<n>.md`. Don't rerun those commands and don't re-judge what they
+decide: a lint or type problem is the gate's to catch. Spend your judgment on what's left:
+whether the tests are meaningful, whether the specs' intent is met, and whether the change fits.
+
 ## Checks
-1. **Tests vs baseline:** run the build and the FULL test suite from "Build & test", then compare
-   with the "Baseline" section:
-   - New failures that weren't in the baseline → discrepancy (`regression`, or `functionality`
-     when the failing test is a new one).
-   - Tests that were already failing in the baseline and still fail → NOT a discrepancy. List
-     them under "Pre-existing failures" for information.
+1. **Gate vs baseline:** read `.factory/gate-<n>.md`.
+   - A static check with verdict FAIL can't reach you: the orchestrator fixes those first. If one
+     does, report it as a `regression` discrepancy as-is.
+   - A test check with verdict FAIL (it passed in the baseline, or is new): read its full log and
+     name each failing test → discrepancy (`regression`, or `functionality` when the failing test
+     is a new one).
+   - KNOWN-FAIL (already failed in the baseline): compare its log with the "Baseline log" it
+     names (for the test suite, also with the failing IDs in the specs' "Baseline"). A test, lint
+     error or type error that isn't in the baseline is a `regression` discrepancy. Failures that
+     were already there are NOT discrepancies: list them under "Pre-existing failures".
+   - If you need to run one test to understand a failure, run only that one.
 2. **Test integrity:**
    - The tests from the "Test plan" exist and cover the specified cases, including edge cases
      and error paths.
@@ -81,10 +94,14 @@ breakdown), earlier `.factory/validation-*.md` files, and the working-tree chang
    secrets, injection).
 5. **Coherence:** matches the codebase's conventions and architecture, introduces no duplicated
    logic, and the items fit together at their interfaces. Check for leftover debug code, TODOs
-   and dead code.
+   and dead code. Conventions that the specs map to a gate check are already settled; judge only
+   those marked "judgment".
+   When you find a problem that a tool could have caught (a lint rule, a boundary check, a type,
+   a property test), report it as usual AND add it under SUGGESTED CHECKS, so the architect can
+   turn it into a check in a later task.
 6. On round n > 1, confirm that the previous round's discrepancies are actually fixed.
 
-`VERDICT: PASS` requires no discrepancies AND a mutation result of PASS or SKIPPED (or ERROR that
+`VERDICT: PASS` requires no discrepancies, no gate check with verdict FAIL, AND a mutation result of PASS or SKIPPED (or ERROR that
 you reported). With a web UI it also requires a BROWSER result of PASS (or ERROR that you reported).
 
 Report only real problems backed by evidence. Don't report style nitpicks the codebase itself
@@ -103,7 +120,9 @@ wait for a notification: block on the real event instead.
 ```
 VERDICT: PASS | FAIL
 ROUND: <n>
-TEST RESULTS: <commands> → <summary>, compared with baseline: <new failures / fixed / unchanged>
+GATE: <PASS|FAIL> · <check: verdict, ...> (from .factory/gate-<n>.md)
+TEST RESULTS: <summary from the gate's test log>, compared with baseline: <new failures / fixed /
+              unchanged>
 PRE-EXISTING FAILURES: <baseline failures still failing, informational>
 MUTATION: <PASS|FAIL|SKIPPED|ERROR> · score <x>% / threshold <N>% · <k> equivalent (listed in
           .factory/mutation-equivalent.txt) · <error text if ERROR>
@@ -115,5 +134,7 @@ D1. [functionality|reliability|coherence|regression|test-integrity|mutation] <fi
     Suggested fix scope: <files a worker should touch; say "test file" explicitly if the test
                           itself must change>
 D2. ...
+SUGGESTED CHECKS:         (informational, omit when none)
+- <rule> → <tool and how it would enforce it>, would have caught D<k>
 ```
 Write each discrepancy so it can be handed to a worker as-is.

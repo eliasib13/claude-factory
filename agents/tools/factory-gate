@@ -1,0 +1,287 @@
+#!/usr/bin/env python3
+"""factory-gate: run a project's deterministic checks and compare them with the task's baseline.
+
+Everything a tool can decide (build, type check, lint, format, import boundaries, the test suite)
+is decided here, by exit codes, before any agent is asked for its judgment. The checks live in
+`.factory/gate.json`, which the architect writes and which persists across tasks:
+
+  {"checks": [
+    {"name": "build",     "cmd": "npm run build",      "kind": "static", "baseline": "pass"},
+    {"name": "typecheck", "cmd": "npx tsc --noEmit",   "kind": "static", "baseline": "pass"},
+    {"name": "lint",      "cmd": "npx eslint .",       "kind": "static", "baseline": "pass"},
+    {"name": "boundaries","cmd": "npx depcruise src",  "kind": "static", "new": true},
+    {"name": "tests",     "cmd": "npm test",           "kind": "test",   "baseline": "fail",
+     "timeout": 1800}
+  ]}
+
+  cmd       shell command, run from the project root
+  kind      "static" (build, types, lint, format, boundaries...) or "test" (runs behavior)
+  baseline  "pass" | "fail": the result before the task changed anything (--record-baseline
+            fills it in)
+  new       true for a check this task adds (a C-item): it has no baseline and must pass
+  timeout   seconds (default 1200)
+
+Verdict per check:
+  PASS        passes
+  FAIL        fails, and passed in the baseline or is new: blocks the gate
+  KNOWN-FAIL  fails, and already failed in the baseline: doesn't block. The validator compares
+              its log with the baseline log (new lint errors, new failing test IDs)
+  FIXED       passes now, failed in the baseline (informational)
+
+Usage:
+  factory-gate [--root DIR] [--only NAMES] [--kind static|test] [--out FILE] [--json FILE]
+  factory-gate --record-baseline [--root DIR]
+  factory-gate --promote-new [--root DIR]
+  factory-gate --list [--root DIR]
+
+  --root DIR         project root (default: nearest folder with .factory/gate.json, from cwd up)
+  --only NAMES       comma-separated check names to run
+  --kind KIND        run only checks of this kind
+  --out FILE         also write the Markdown report to FILE
+  --json FILE        also write the machine-readable result to FILE
+  --record-baseline  run every check that isn't new, store pass/fail as its baseline in
+                     gate.json, and keep each check's output in .factory/gate-baseline/<name>.log
+                     (gate.json and that folder are the only things this tool writes in the
+                     project, apart from --out/--json)
+  --promote-new      at the end of a task: run the new checks, and turn each one that passes
+                     into a regular check with baseline "pass", so later tasks keep enforcing
+                     it. A new check that fails stays new and makes the gate FAIL.
+  --list             print the checks and exit
+
+Full output of every check goes to a log file under /tmp/factory-gate-<project hash>/; the
+report shows the tail of each failure and the log path.
+
+Output: a Markdown report on stdout ending with exactly one line
+  GATE: PASS | FAIL | ERROR
+Exit codes: 0 PASS, 1 FAIL, 2 ERROR (missing or invalid gate.json, or a check that couldn't run).
+"""
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+DEFAULT_TIMEOUT = 1200
+TAIL_LINES = 40
+KINDS = ("static", "test")
+
+
+def find_root(start):
+    d = Path(start).resolve()
+    for p in (d, *d.parents):
+        if (p / ".factory" / "gate.json").is_file():
+            return p
+    return None
+
+
+def load(root):
+    path = root / ".factory" / "gate.json"
+    try:
+        cfg = json.loads(path.read_text())
+    except FileNotFoundError:
+        raise ValueError(f"{path} not found")
+    except json.JSONDecodeError as e:
+        raise ValueError(f"{path} is not valid JSON: {e}")
+    checks = cfg.get("checks") if isinstance(cfg, dict) else None
+    if not isinstance(checks, list) or not checks:
+        raise ValueError(f'{path} needs a non-empty "checks" list')
+    seen = set()
+    for i, c in enumerate(checks):
+        where = f"check #{i + 1}"
+        if not isinstance(c, dict):
+            raise ValueError(f"{where} is not an object")
+        name, cmd = c.get("name"), c.get("cmd")
+        if not isinstance(name, str) or not name or "," in name:
+            raise ValueError(f"{where}: 'name' must be a non-empty string without commas")
+        if name in seen:
+            raise ValueError(f"duplicate check name '{name}'")
+        seen.add(name)
+        if not isinstance(cmd, str) or not cmd.strip():
+            raise ValueError(f"{name}: 'cmd' must be a non-empty string")
+        if c.get("kind", "static") not in KINDS:
+            raise ValueError(f"{name}: 'kind' must be one of {KINDS}")
+        if c.get("baseline") not in (None, "pass", "fail"):
+            raise ValueError(f"{name}: 'baseline' must be \"pass\" or \"fail\"")
+        t = c.get("timeout", DEFAULT_TIMEOUT)
+        if not isinstance(t, (int, float)) or t <= 0:
+            raise ValueError(f"{name}: 'timeout' must be a positive number")
+    return path, cfg
+
+
+def run(cmd, root, timeout, log):
+    """Run cmd in its own session; return (exit code or None on timeout, seconds)."""
+    start = time.monotonic()
+    with open(log, "w") as out:
+        p = subprocess.Popen(cmd, cwd=root, shell=True, stdout=out, stderr=subprocess.STDOUT,
+                             stdin=subprocess.DEVNULL, start_new_session=True)
+        try:
+            code = p.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            p.wait()
+            code = None
+    return code, time.monotonic() - start
+
+
+def tail(log, n=TAIL_LINES):
+    try:
+        lines = Path(log).read_text(errors="replace").splitlines()
+    except OSError:
+        return ""
+    return "\n".join(lines[-n:])
+
+
+def verdict(check, passed):
+    base = None if check.get("new") else check.get("baseline")
+    if passed:
+        return "FIXED" if base == "fail" else "PASS"
+    return "KNOWN-FAIL" if base == "fail" else "FAIL"
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--root")
+    ap.add_argument("--only")
+    ap.add_argument("--kind", choices=KINDS)
+    ap.add_argument("--out")
+    ap.add_argument("--json", dest="json_out")
+    g = ap.add_mutually_exclusive_group()
+    g.add_argument("--record-baseline", action="store_true")
+    g.add_argument("--promote-new", action="store_true")
+    g.add_argument("--list", action="store_true")
+    a = ap.parse_args()
+
+    def error(msg):
+        report = f"# factory-gate\n\nERROR: {msg}\n\nGATE: ERROR\n"
+        print(report, end="")
+        if a.out:
+            Path(a.out).write_text(report)
+        return 2
+
+    root = Path(a.root).resolve() if a.root else find_root(os.getcwd())
+    if root is None:
+        return error("no .factory/gate.json found from here up; pass --root, or have the "
+                     "architect write one")
+    try:
+        path, cfg = load(root)
+    except ValueError as e:
+        return error(str(e))
+    checks = cfg["checks"]
+
+    if a.list:
+        for c in checks:
+            state = "new" if c.get("new") else c.get("baseline", "no baseline")
+            print(f"{c['name']:<16} {c.get('kind', 'static'):<7} {state:<12} {c['cmd']}")
+        return 0
+
+    if a.only:
+        names = [n.strip() for n in a.only.split(",") if n.strip()]
+        unknown = [n for n in names if n not in {c["name"] for c in checks}]
+        if unknown:
+            return error(f"unknown check(s): {', '.join(unknown)}")
+        checks = [c for c in checks if c["name"] in names]
+    if a.kind:
+        checks = [c for c in checks if c.get("kind", "static") == a.kind]
+    if a.record_baseline:
+        checks = [c for c in checks if not c.get("new")]
+    if a.promote_new:
+        checks = [c for c in checks if c.get("new")]
+    if not checks and a.promote_new:
+        print("# factory-gate: no new checks to promote\n\nGATE: PASS")
+        return 0
+    if not checks:
+        return error("no checks selected")
+
+    logdir = Path("/tmp") / f"factory-gate-{hashlib.sha1(str(root).encode()).hexdigest()[:10]}"
+    logdir.mkdir(parents=True, exist_ok=True)
+
+    results = []
+    for c in checks:
+        log = logdir / f"{c['name']}.log"
+        print(f"[factory-gate] running {c['name']}: {c['cmd']}", file=sys.stderr, flush=True)
+        try:
+            code, secs = run(c["cmd"], root, c.get("timeout", DEFAULT_TIMEOUT), log)
+        except OSError as e:
+            return error(f"{c['name']}: couldn't start: {e}")
+        results.append({"name": c["name"], "kind": c.get("kind", "static"), "cmd": c["cmd"],
+                        "exit": code, "timed_out": code is None, "seconds": round(secs, 1),
+                        "passed": code == 0, "log": str(log),
+                        "baseline": "new" if c.get("new") else c.get("baseline"),
+                        "verdict": verdict(c, code == 0)})
+
+    if a.record_baseline or a.promote_new:
+        by_name = {r["name"]: r for r in results}
+        for c in cfg["checks"]:
+            r = by_name.get(c["name"])
+            if r is None:
+                continue
+            if a.record_baseline:
+                c["baseline"] = "pass" if r["passed"] else "fail"
+                bdir = root / ".factory" / "gate-baseline"
+                bdir.mkdir(exist_ok=True)
+                shutil.copyfile(r["log"], bdir / f"{c['name']}.log")
+            elif r["passed"]:
+                c.pop("new", None)
+                c["baseline"] = "pass"
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(cfg, indent=2) + "\n")
+        os.replace(tmp, path)
+        title = "baseline recorded" if a.record_baseline else "new checks promoted"
+        lines = [f"# factory-gate: {title}", "", f"Project: {root}", ""]
+        for r in results:
+            state = "pass" if r["passed"] else ("fail (timed out)" if r["timed_out"] else
+                                                f"fail (exit {r['exit']})")
+            if a.promote_new:
+                state += " -> promoted" if r["passed"] else " -> stays new"
+            lines.append(f"- {r['name']}: {state} · {r['seconds']}s · log {r['log']}")
+        failed = a.promote_new and not all(r["passed"] for r in results)
+        lines += ["", f"Stored in {path}.", "", f"GATE: {'FAIL' if failed else 'PASS'}"]
+        report = "\n".join(lines) + "\n"
+        print(report, end="")
+        if a.out:
+            Path(a.out).write_text(report)
+        return 1 if failed else 0
+
+    blocking = [r for r in results if r["verdict"] == "FAIL"]
+    gate = "FAIL" if blocking else "PASS"
+    lines = ["# factory-gate", "", f"Project: {root}", "",
+             "| check | kind | baseline | result | verdict | time |",
+             "|---|---|---|---|---|---|"]
+    for r in results:
+        res = "pass" if r["passed"] else ("timeout" if r["timed_out"] else f"exit {r['exit']}")
+        lines.append(f"| {r['name']} | {r['kind']} | {r['baseline'] or '-'} | {res} | "
+                     f"{r['verdict']} | {r['seconds']}s |")
+    for r in results:
+        if r["passed"]:
+            continue
+        lines += ["", f"## {r['verdict']}: {r['name']}", "", f"Command: `{r['cmd']}`",
+                  f"Full log: {r['log']}"]
+        blog = root / ".factory" / "gate-baseline" / f"{r['name']}.log"
+        if r["verdict"] == "KNOWN-FAIL" and blog.is_file():
+            lines.append(f"Baseline log: {blog}")
+        lines += ["", "```", tail(r["log"]), "```"]
+    if not any(r["baseline"] for r in results):
+        lines += ["", "Note: no check has a baseline; run --record-baseline before the task "
+                  "changes anything."]
+    lines += ["", f"GATE: {gate}"]
+    report = "\n".join(lines) + "\n"
+    print(report, end="")
+    if a.out:
+        Path(a.out).write_text(report)
+    if a.json_out:
+        Path(a.json_out).write_text(json.dumps({"gate": gate, "root": str(root),
+                                                "checks": results}, indent=2) + "\n")
+    return 1 if blocking else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

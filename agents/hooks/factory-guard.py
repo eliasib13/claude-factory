@@ -65,7 +65,7 @@ WRITE_TOOLS = {"Write", "Edit", "MultiEdit", "NotebookEdit"}
 # Paths (relative to project root) each role may write with Write/Edit tools.
 WRITE_RULES = {
     "orchestrator": [".factory/*"],
-    "architect": [".factory/specs.md"],
+    "architect": [".factory/specs.md", ".factory/gate.json"],
     "oracle": [".factory/research/*.md"],
     "validator": [".factory/validation-*.md", ".factory/mutation-equivalent.txt"],
     "integrator": [],  # it has no write tools anyway

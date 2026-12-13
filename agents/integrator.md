@@ -31,7 +31,8 @@ Input: the base branch and the task branch name.
 4. **Commit per work item**, using the "Work breakdown" in `.factory/specs.md`. Every file
    belongs to exactly one item, so stage files by item and commit them in this order:
    1. S-items: one `chore` commit each, e.g. `chore: add Stryker for mutation testing`.
-   2. For each feature, in dependency order:
+   2. C-items: one commit each, e.g. `chore: forbid importing db/ from ui/ (TU-13)`.
+   3. For each feature, in dependency order:
       - its T-item first, e.g. `test: add truncate tests (TU-13)`, with the commit body saying
         "Tests fail until the implementation commit that follows."
       - then its W-item, e.g. `feat: add truncate (TU-13)`.

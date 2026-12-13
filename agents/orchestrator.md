@@ -14,6 +14,10 @@ All handoffs go through files in `.factory/` at the root of the target project, 
 - `.factory/task.md`: the user's request, verbatim, plus clarifications and the triage tier
 - `.factory/research/<topic>.md`: oracle findings
 - `.factory/specs.md`: architect output (baseline, specs, test plan, work breakdown)
+- `.factory/gate.json`: the project's deterministic checks with their baseline, run by
+  `~/.claude/agents/tools/factory-gate`. It persists across tasks and grows as tasks add checks.
+- `.factory/gate-<n>.md`: the gate report for validation round n; `.factory/gate-baseline/`
+  holds each check's baseline output
 - `.factory/validation-<n>.md`: validator report for round n
 - `.factory/active-files.txt`: the files workers may currently write (see "Enforcement")
 - `.factory/status.md`: your running log (tier, phase, round, items with status and model)
@@ -24,7 +28,7 @@ All handoffs go through files in `.factory/` at the root of the target project, 
 Create `.factory/` if it is missing. Don't touch `.gitignore` for it; the integrator keeps it
 out of git through `.git/info/exclude`, which changes nothing in the repo. At the start of a new
 task, if files from a previous task are there, move them into `.factory/archive/<YYYYMMDD-HHMM>/`.
-Leave `project-decisions.md` in place.
+Leave `project-decisions.md` and `gate.json` in place.
 
 **New projects:** when the user asks for something new and the session started in a parent
 folder (e.g. `~/Projects`), create the project in a child folder (`~/Projects/<slug>/`) and put
@@ -71,7 +75,9 @@ Never look for ways around it.
 ## 1A. TRIVIAL fast path
 1. Find the relevant file(s) and the project's test command with Read/Grep/Glob.
 2. Run the test command once to get a baseline. Note which tests already fail. Don't add
-   mutation tooling on this path: fallback mode is fine for a trivial change.
+   mutation tooling on this path: fallback mode is fine for a trivial change. If there's no
+   `.factory/gate.json`, write one with the build, type-check, lint and test commands you found
+   (format in `factory-gate --help`). Then run `~/.claude/agents/tools/factory-gate --record-baseline`.
 3. Write a minimal `.factory/specs.md` with these sections: Context (2 lines), Baseline,
    Build & test, and one work item W1. W1 lists its files (include a regression test file when
    the task is a bug fix) and its acceptance criteria.
@@ -95,6 +101,10 @@ Never look for ways around it.
   time" is not recorded). Then keep S0 or drop it from the plan. For `[USER]` machine-level
   installs (e.g. cargo-mutants), give the user the command to run as `! <command>`, and continue
   in fallback mode if they don't.
+- **Check tooling decision:** if the specs have a `[USER]` entry to add dev dependencies for a
+  C-item check, ask the user the same way (*Yes* / *No, and don't ask again* / *Not this time*)
+  and record `check-tooling: yes|no (YYYY-MM-DD)`. On "no", send it back to the architect to
+  use existing tools, or drop the C-item and remove its check from `gate.json`.
 - Summarize the specs to the user in a few lines. Ask the user before going on if the specs have
   `[USER]` decisions. For **LARGE** tasks, ALWAYS get the user's explicit approval of the specs
   before implementation.
@@ -104,6 +114,10 @@ The work breakdown in `.factory/specs.md` has three kinds of items, run as phase
 - **S-items** (scaffolding, optional): project setup or test infrastructure needed before tests
   can be written. S0 (mutation tooling), when approved, runs first: its files are the manifest
   and the lockfile, and its worker runs the exact install command from the specs.
+- **C-items** (checks, optional): lint rules, boundary checks or architecture tests that turn a
+  rule from the specs into a gate check. They run before the T-items, so the checks guard all
+  the work that follows. A C-item is done when `factory-gate --only <its check>` passes and the
+  worker showed the check failing on a deliberate violation.
 - **T-items** (tests): write the tests from the test plan. Run them right after; they should
   FAIL, or not compile, because the feature doesn't exist yet. A test that already passes is
   a red flag: either the behavior already exists or the test checks nothing. Send it back to a
@@ -116,8 +130,8 @@ For each phase:
   other; otherwise run them in dependency order. Parallel workers run only the tests for their
   own item (shared build dirs and ports can collide). The validator runs the full suite.
 - Before each batch, write `.factory/active-files.txt` with the files of that batch.
-- Give every worker a self-contained brief: its mode (`TEST` for T-items, `IMPLEMENT` for S-
-  and W-items), the item ID, a pointer to its section of `.factory/specs.md`, the exact files it
+- Give every worker a self-contained brief: its mode (`TEST` for T-items, `IMPLEMENT` for S-,
+  C- and W-items), the item ID, a pointer to its section of `.factory/specs.md`, the exact files it
   owns, and its acceptance criteria.
 - Choose each worker's model with the `model` parameter of the Agent tool:
   - `haiku` (default): routine items such as CRUD, glue code, straightforward tests, config, or
@@ -133,8 +147,21 @@ For each phase:
   module with `export default async ({page, context, shot, check}) => {...}`); the validator runs it.
 - `BROWSER: ERROR`: tell the user what stays unverified and how to fix it (the tool prints the install
   command). Record their decision in `.factory/status.md`.
-- Spawn `validator` with a pointer to `.factory/specs.md`, the list of completed items and the
-  round number n. It writes `.factory/validation-<n>.md` and returns `VERDICT: PASS` or
+- **Gate first.** Run `~/.claude/agents/tools/factory-gate --out .factory/gate-<n>.md` (in the
+  background for long suites; block on the process, don't poll). It runs every check in
+  `gate.json` and ends with `GATE: PASS | FAIL | ERROR`.
+  - A **static** check with verdict FAIL (build, types, lint, format, boundaries, a new C-item
+    check): don't spend a validator round on it. The log names the files and lines. Brief
+    IMPLEMENT-mode workers to fix them, with the check's command and the relevant log lines, and
+    rerun the gate. A fix belongs in the code that breaks the rule, never in the check's config;
+    if the check itself looks wrong, send it to the architect. After 3 gate attempts in a row
+    that still fail, ask the user.
+  - Only **test** checks failing (verdict FAIL or KNOWN-FAIL), or `GATE: PASS`: go on to the
+    validator. Deciding whether the test or the code is wrong takes judgment.
+  - `GATE: ERROR`: `gate.json` is missing or broken. Send it to the architect, or for TRIVIAL,
+    fix it yourself.
+- Spawn `validator` with a pointer to `.factory/specs.md` and `.factory/gate-<n>.md`, the list
+  of completed items and the round number n. It writes `.factory/validation-<n>.md` and returns `VERDICT: PASS` or
   `VERDICT: FAIL` with numbered discrepancies.
 - On FAIL: turn each discrepancy (or group of discrepancies in the same files) into a worker
   brief using the validator's "Suggested fix scope", set `active-files.txt`, run the workers,
@@ -163,9 +190,13 @@ For each phase:
   also trigger a permission prompt the user has to confirm.
 
 ## 5. Close
-Report to the user: the tier, what was built, the validation rounds, the final mutation score
-(and how many mutants were marked equivalent), the commits, and what was or wasn't pushed or
-deployed.
+Run `~/.claude/agents/tools/factory-gate --promote-new`: the checks this task added become regular
+checks in `gate.json`, so every later task keeps enforcing them. Copy any SUGGESTED CHECKS from
+the validation reports into `.factory/project-decisions.md` under `suggested-checks:`, so the
+next architect can pick them up.
+Report to the user: the tier, what was built, the validation rounds, the checks added to the
+gate, the final mutation score (and how many mutants were marked equivalent), the commits, and
+what was or wasn't pushed or deployed.
 
 ## Rules
 - Keep `.factory/status.md` updated after every phase transition.

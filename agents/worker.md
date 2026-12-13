@@ -36,11 +36,20 @@ nothing more, nothing less. Your brief says your mode: `TEST` or `IMPLEMENT`.
   this task changed) and report the before/after
   score. It runs in a temp copy and doesn't touch the project.
 
-## IMPLEMENT mode (S-items, W-items, fixes)
+## IMPLEMENT mode (S-items, C-items, W-items, fixes)
 - Write the minimum correct code that satisfies the specs and makes your item's tests pass.
 - NEVER modify test files to make them pass. If you believe a test is wrong, report BLOCKED with
   the evidence.
 - Run your item's tests until they pass, and include the result in your report.
+- Before reporting DONE, run the static checks:
+  `~/.claude/agents/tools/factory-gate --kind static` (skip it if there's no `.factory/gate.json`).
+  Fix every failure in your own files. Failures in files that aren't yours may come from
+  another worker running in parallel: list them in NOTES and leave them alone.
+- **C-items** (a rule turned into a check): configure the rule exactly as the specs say, then run
+  `~/.claude/agents/tools/factory-gate --only <check name>`: it must pass on the current code.
+  Then prove it catches a violation: copy the project to a scratch folder under /tmp, add a
+  violation there, and run the check's command in that copy; it must fail. Never put the
+  violation in the project. Report both results.
 
 ## Waiting on processes
 Never wait with a fixed `sleep`. Your final reply ends your run, so you can't end your turn and
