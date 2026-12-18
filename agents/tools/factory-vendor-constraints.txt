@@ -1,0 +1,6 @@
+# Known-good dependency bounds for crapper, dryer and mutator (github.com/unclebob).
+# factory_lib.py first installs each tool with the newest dependencies. It applies these bounds
+# only when that build fails its smoke test, so an upstream fix is picked up automatically.
+#
+# 2026-12: tree-sitter-language-pack 2.x removed `download`, which treesitter.py imports.
+tree-sitter-language-pack<2

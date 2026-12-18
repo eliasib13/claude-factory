@@ -51,8 +51,8 @@ whether the tests are meaningful, whether the specs' intent is met, and whether 
    copy. Do the other checks meanwhile. If nothing else is left, wait with one foreground
    `timeout 170 tail --pid=<pid> -f /dev/null` at a time; don't stack background wait loops.
    A score marked INCOMPLETE covers only the batches that finished: never report it as the score.
-   This runs a real mutation tool (mutmut / Stryker / cargo-mutants) on the changed source files
-   in a temporary copy. For JS/TS it mutates only the changed lines: don't widen it with
+   This runs a real mutation tool (mutmut / Stryker / cargo-mutants, or Uncle Bob's mutator for
+   Go, Java, Clojure and Swift) on the changed source files in a temporary copy. For JS/TS it mutates only the changed lines: don't widen it with
    `--all-lines` unless the specs ask for it. A batch that times out keeps what it finished, so one
    rerun of the same command resumes it. It ends with `RESULT: PASS | FAIL | SKIPPED | ERROR`. Triage EVERY
    surviving mutant, even when the score is above the threshold, and list each one in the
@@ -77,6 +77,15 @@ whether the tests are meaningful, whether the specs' intent is met, and whether 
      an error message): informational. List it, but don't fail the round for it.
    `RESULT: ERROR` (tool missing or broken): report it under MUTATION and do NOT fail the round
    for it alone. The orchestrator decides with the user.
+2c. **CRAP (when gate.json has a `crap` check):** its verdict is the gate's. For each function
+   its log lists under FAIL (complex and under-tested, new or worse than the base), decide the
+   remedy and report one discrepancy per function:
+   - its untested branches are behavior the specs define → `test-integrity`, fix scope: the test
+     file, naming the branches to cover (the log gives the coverage needed);
+   - the log says no coverage can fix it, or the function mixes several jobs → `coherence`, fix
+     scope: the source file, saying how to split it;
+   - the untested branch is dead or redundant code → `coherence`: remove it.
+   WORSE and KNOWN rows are informational; list them under CRAP, don't fail the round for them.
 3. **Functionality:** every acceptance criterion is met, including those that can't be tested
    automatically. Check that too against the intent in `task.md`, so spec gaps get caught. When
    practical, exercise the feature directly.
@@ -93,7 +102,13 @@ whether the tests are meaningful, whether the specs' intent is met, and whether 
    failures of external calls), resource cleanup, and security basics (input validation,
    secrets, injection).
 5. **Coherence:** matches the codebase's conventions and architecture, introduces no duplicated
-   logic, and the items fit together at their interfaces. Check for leftover debug code, TODOs
+   logic, and the items fit together at their interfaces. For duplication, run
+   `~/.claude/agents/tools/factory-dry --json /tmp/factory-dry-<n>.json` (seconds; static, Uncle
+   Bob's dryer). It lists pairs of structurally similar functions where at least one side is
+   changed code, compared with the whole project. Read both sides of each pair: real duplication
+   (the new code re-implements something that exists, or two new functions should be one) is a
+   `coherence` discrepancy naming the function to reuse or extract; a coincidental likeness
+   (same shape, different meaning) is listed under DUPLICATION as dismissed, with one line why. Check for leftover debug code, TODOs
    and dead code. Conventions that the specs map to a gate check are already settled; judge only
    those marked "judgment".
    When you find a problem that a tool could have caught (a lint rule, a boundary check, a type,
@@ -127,6 +142,8 @@ PRE-EXISTING FAILURES: <baseline failures still failing, informational>
 MUTATION: <PASS|FAIL|SKIPPED|ERROR> · score <x>% / threshold <N>% · <k> equivalent (listed in
           .factory/mutation-equivalent.txt) · <error text if ERROR>
 BROWSER: <PASS|FAIL|ERROR|N/A (no web UI)> · <checks passed>/<total> · screenshots reviewed: <list>
+CRAP: <PASS|FAIL|SKIPPED|N/A (no crap check)> · <FAIL functions> · <WORSE/KNOWN, informational>
+DUPLICATION: <PASS|REVIEW|SKIPPED|ERROR> · <k> pair(s): <reported as D.. / dismissed: why>
 DISCREPANCIES:            (omit when PASS)
 D1. [functionality|reliability|coherence|regression|test-integrity|mutation] <file:line>
     Problem: <what is wrong, with evidence>

@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""factory-dry: find structural duplicates that involve the code a task changed.
+
+Runs Uncle Bob's dryer (github.com/unclebob/dryer, kept up to date by factory_lib.py) on the
+WHOLE project, so new code is compared with existing code too, then keeps only the candidate
+pairs where at least one side overlaps a line changed since --base. Names, locals and literals
+are normalized away; what stays is the call names, operators and tree shape. Languages:
+Clojure, Java, Go, TypeScript, Rust, Python, Swift.
+
+It's advisory: a candidate is a pair worth a look, not a verdict. Duplication that should be
+one function is a coherence problem; two forms that only look alike are fine.
+
+It runs on a temporary copy of the project's source files; the project is never modified.
+
+Usage:
+  factory-dry [--base REF] [--root DIR] [--json OUT] [--threshold N] [--min-lines N]
+              [--min-nodes N]
+
+  --base REF       what the work is compared with (default HEAD: the uncommitted work)
+  --threshold N    minimum structural similarity, 0..1 (default 0.82, dryer's)
+  --min-lines N    minimum lines in a candidate form (default 4)
+  --min-nodes N    minimum normalized syntax nodes (default 20)
+
+Output: a Markdown report ending with exactly one line  RESULT: PASS | REVIEW | SKIPPED | ERROR
+  PASS    no candidate touches the changed code
+  REVIEW  candidates are listed; each needs a judgment
+Exit codes: 0 PASS, REVIEW or SKIPPED; 2 ERROR.
+"""
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import factory_lib as fl  # noqa: E402
+
+SOURCE_EXT = (".clj", ".cljc", ".cljs", ".cljd", ".bb", ".java", ".go", ".ts", ".tsx", ".mts",
+              ".cts", ".rs", ".py", ".swift")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--base", default="HEAD")
+    ap.add_argument("--root")
+    ap.add_argument("--json")
+    ap.add_argument("--threshold", default="0.82")
+    ap.add_argument("--min-lines", default="4")
+    ap.add_argument("--min-nodes", default="20")
+    args = ap.parse_args()
+    root = Path(args.root).resolve() if args.root else (fl.git_root(os.getcwd()) or Path.cwd().resolve())
+    print("# Duplication report (dryer)\n")
+
+    def finish(status, code, result=None, msg=None):
+        if msg:
+            print(msg + "\n")
+        print(f"RESULT: {status}")
+        if args.json:
+            Path(args.json).write_text(json.dumps({"result": status, **(result or {})}, indent=2) + "\n")
+        return code
+
+    changed = {f: l for f, l in fl.changed_lines(root, args.base).items() if f.endswith(SOURCE_EXT)}
+    if not changed:
+        return finish("SKIPPED", 0, msg="No changed source files.")
+    try:
+        cmd = fl.ensure("dryer")
+    except fl.VendorError as e:
+        return finish("ERROR", 2, msg=f"dryer unavailable: {e}")
+
+    with tempfile.TemporaryDirectory(prefix="factory-dry-") as tmp:
+        work = Path(tmp) / "src"
+        for f in fl.project_files(root):
+            if f.endswith(SOURCE_EXT):
+                (work / f).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(root / f, work / f)
+        p = subprocess.run([*cmd, "--root", str(work), "--edn", "--threshold", args.threshold,
+                            "--min-lines", args.min_lines, "--min-nodes", args.min_nodes],
+                           cwd=work, capture_output=True, text=True, timeout=1800)
+        if p.returncode != 0:
+            return finish("ERROR", 2, msg=f"dryer exited {p.returncode}:\n{fl.tail(p.stdout + p.stderr)}")
+        try:
+            data = fl.read_edn(p.stdout)
+        except (ValueError, IndexError) as e:
+            return finish("ERROR", 2, msg=f"can't read dryer's output ({e}):\n{fl.tail(p.stdout)}")
+        warnings = fl.tail("\n".join(l for l in p.stderr.splitlines() if not l.startswith("Wrote ")), 10)
+
+    def touches(side):
+        lines = changed.get(side["file"], ())
+        if side["file"] in changed and lines is None:
+            return True
+        return any(side["start-line"] <= n <= side["end-line"] for n in lines)
+
+    hits = []
+    for c in data.get("candidates", []) if isinstance(data, dict) else []:
+        lt, rt = touches(c["left"]), touches(c["right"])
+        if lt or rt:
+            hits.append({**c, "left_changed": lt, "right_changed": rt})
+    hits.sort(key=lambda c: -c["score"])
+
+    if warnings.strip():
+        print(f"dryer warnings:\n```\n{warnings}\n```\n")
+    if not hits:
+        return finish("PASS", 0, {"candidates": []},
+                      f"No duplicate candidates involve the {len(changed)} changed source file(s).")
+    print(f"{len(hits)} candidate pair(s) involve changed code (score = structural similarity, "
+          "1.0 = same shape). `*` marks the changed side.\n")
+    for i, c in enumerate(hits, 1):
+        def where(side, ch):
+            return f"{side['file']}:{side['start-line']}-{side['end-line']}{' *' if ch else ''}"
+        print(f"{i}. score {c['score']:.2f} ({c['language']})\n"
+              f"   - {where(c['left'], c['left_changed'])}\n"
+              f"   - {where(c['right'], c['right_changed'])}")
+    print("\nFor each pair, read both forms and decide: real duplication (extract or reuse the "
+          "existing one), or a coincidental likeness (no action).\n")
+    return finish("REVIEW", 0, {"candidates": hits})
+
+
+if __name__ == "__main__":
+    sys.exit(main())

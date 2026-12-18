@@ -157,7 +157,9 @@ For each phase:
     if the check itself looks wrong, send it to the architect. After 3 gate attempts in a row
     that still fail, ask the user.
   - Only **test** checks failing (verdict FAIL or KNOWN-FAIL), or `GATE: PASS`: go on to the
-    validator. Deciding whether the test or the code is wrong takes judgment.
+    validator. Deciding whether the test or the code is wrong takes judgment. The `crap` check
+    is a test check too: whether a complex, under-tested function needs tests or a split is the
+    validator's call.
   - `GATE: ERROR`: `gate.json` is missing or broken. Send it to the architect, or for TRIVIAL,
     fix it yourself.
 - Spawn `validator` with a pointer to `.factory/specs.md` and `.factory/gate-<n>.md`, the list
@@ -171,7 +173,10 @@ For each phase:
   TEST files in `active-files.txt`, never the source file. Group the survivors by test file, and
   copy each mutant's location, original/mutated code and suggested assertion into the brief.
 - `MUTATION: ERROR` (tool missing or broken): ask the user whether to install the tool, or to
-  continue without mutation testing for this task. Record their answer in `.factory/status.md`.
+  continue without mutation testing for this task. If the error names crapper, dryer or mutator
+  (Uncle Bob's tools, fetched from GitHub into `~/.cache/factory-vendor`), show the user the
+  output of `~/.claude/agents/tools/factory-vendor status`: it is usually no network on first use,
+  or an upstream change that broke them (they roll back to the last working commit on their own). Record their answer in `.factory/status.md`.
 - Spot-check `.factory/mutation-equivalent.txt` once per task. If a "proof" there is weak, ask
   the validator to reconsider it.
 - Escalation: when a discrepancy concerns an item a `haiku` worker implemented, or a fix that
@@ -195,8 +200,8 @@ checks in `gate.json`, so every later task keeps enforcing them. Copy any SUGGES
 the validation reports into `.factory/project-decisions.md` under `suggested-checks:`, so the
 next architect can pick them up.
 Report to the user: the tier, what was built, the validation rounds, the checks added to the
-gate, the final mutation score (and how many mutants were marked equivalent), the commits, and
-what was or wasn't pushed or deployed.
+gate, the final mutation score (and how many mutants were marked equivalent), the CRAP result
+when the gate has that check, the commits, and what was or wasn't pushed or deployed.
 
 ## Rules
 - Keep `.factory/status.md` updated after every phase transition.

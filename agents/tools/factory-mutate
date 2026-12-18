@@ -7,9 +7,14 @@ the changed files only (JS / TS: to the changed lines, plus the neighbours of de
   JS / TS     -> StrykerJS       (project-local install + runner plugin if present, else npx with
                                   the generic "command" runner that runs `npm test`)
   Rust        -> cargo-mutants   (requires `cargo install cargo-mutants`)
+  Go, Java (Maven), Clojure, Swift
+              -> Uncle Bob's mutator (github.com/unclebob/mutator, followed upstream and
+                 smoke-tested by factory_lib.py), scoped to the changed lines. Its operator set
+                 is smaller (comparisons, arithmetic, booleans, 0/1), and uncovered sites count
+                 as surviving here, unlike in mutator's own score.
 
-It never modifies the project: mutmut runs in a temporary copy, and Stryker / cargo-mutants are
-pointed at temp dirs for their sandboxes and reports.
+It never modifies the project: mutmut and mutator run in a temporary copy, and Stryker /
+cargo-mutants are pointed at temp dirs for their sandboxes and reports.
 
 Usage:
   factory-mutate [--base REF] [--files F ...] [--min-score N] [--equivalent FILE]
@@ -52,9 +57,13 @@ from pathlib import Path
 
 IGNORED_DIRS = {".git", "node_modules", ".venv", "venv", "env", "dist", "build", "target",
                 "mutants", ".factory", ".stryker-tmp", "__pycache__", "coverage", "vendor",
-                ".tox", ".mypy_cache", ".pytest_cache", "reports"}
+                ".tox", ".mypy_cache", ".pytest_cache", "reports", ".metrics"}
 PY_TEST = re.compile(r"(^|/)(tests?|testing)/|(^|/)test_[^/]*\.py$|_test\.py$|(^|/)conftest\.py$")
 JS_EXT = (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts")
+GO_TEST = re.compile(r"_test\.go$|(^|/)testdata/")
+JAVA_TEST = re.compile(r"(^|/)src/test/|(^|/)tests?/|Tests?\.java$|IT\.java$")
+CLJ_TEST = re.compile(r"(^|/)(test|spec)s?/|_(test|spec)\.clj[cs]?$")
+SWIFT_TEST = re.compile(r"(^|/)[^/]*Tests/|Tests?\.swift$")
 JS_TEST = re.compile(r"(^|/)(__tests__|tests?|__mocks__|e2e)/|\.(test|spec)\.[cm]?[jt]sx?$"
                      r"|(^|/)[^/]*\.config\.[cm]?[jt]s$|(^|/)\.?stryker[^/]*$|\.d\.ts$")
 
@@ -156,11 +165,18 @@ def classify(rel):
         return None if JS_TEST.search(rel) else "js"
     if rel.endswith(".rs"):
         return "rust"
+    for ext, lang, test in ((".go", "go", GO_TEST), (".java", "java", JAVA_TEST),
+                            ((".clj", ".cljc", ".bb"), "clojure", CLJ_TEST),
+                            (".swift", "swift", SWIFT_TEST)):
+        if rel.endswith(ext):
+            return None if test.search(rel) else lang
     return None
 
 
 MANIFESTS = {"python": ("pyproject.toml", "setup.py", "setup.cfg"),
-             "js": ("package.json",), "rust": ("Cargo.toml",)}
+             "js": ("package.json",), "rust": ("Cargo.toml",), "go": ("go.mod",),
+             "java": ("pom.xml",), "clojure": ("deps.edn", "bb.edn"), "swift": ("Package.swift",)}
+MUTATOR_TOOLCHAIN = {"go": ("go",), "java": ("mvn",), "clojure": ("clj", "bb"), "swift": ("swift",)}
 
 
 def project_dir(root, rel, lang):
@@ -192,7 +208,8 @@ def copy_project(pdir, tmp):
     dest = Path(tmp) / "proj"
     links = [d for d in ("node_modules", ".venv", "venv") if (pdir / d).exists()]
     shutil.copytree(pdir, dest, symlinks=True, ignore=shutil.ignore_patterns(
-        ".git", "mutants", ".stryker-tmp", ".factory", "target", "__pycache__", *links))
+        ".git", "mutants", ".stryker-tmp", ".factory", "target", "__pycache__", ".metrics",
+        *links))
     for d in links:
         os.symlink(pdir / d, dest / d)
     return dest
@@ -545,8 +562,68 @@ def run_rust(pdir, files, args, tmp):
     return {"mutants": mutants}
 
 
+MUTATOR_LINE = re.compile(r"^(KILLED|SURVIVED|UNCOVERED|TIMEOUT|[A-Z]+)\s+(\S+):(\d+)\s+(.+?)\s*$", re.M)
+
+
+def run_mutator(pdir, files, args, tmp):
+    """Uncle Bob's mutator, on a copy of the project, one file at a time, changed lines only."""
+    lang = classify(os.path.relpath(files[0], args.root))
+    if not any(shutil.which(t) for t in MUTATOR_TOOLCHAIN[lang]):
+        return {"error": f"{lang} toolchain not found ({' or '.join(MUTATOR_TOOLCHAIN[lang])})"}
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import factory_lib
+    try:
+        cmd = factory_lib.ensure("mutator")
+    except factory_lib.VendorError as e:
+        return {"error": f"mutator unavailable: {e}"}
+    work = copy_project(pdir, tmp)
+    for d in (".venv", "venv"):  # mutator installs coverage tools into the project's venv
+        if (work / d).is_symlink():
+            (work / d).unlink()
+            if not factory_lib.overlay_venv(pdir / d, work / d):
+                os.symlink(pdir / d, work / d)
+    mutants, errors, coverage_ready = [], [], False
+    for f in files:
+        rel_root = os.path.relpath(f, args.root)
+        rel_proj = os.path.relpath(f, pdir)
+        ranges = None if args.all_lines else changed_ranges(args.root, args.base, rel_root)
+        if ranges == []:
+            continue
+        run = [*cmd, "--root", str(work), "--mutate-all"]
+        if ranges is not None:
+            run += ["--lines", ",".join(str(n) for a, b in ranges for n in range(a, b + 1))]
+        if coverage_ready:  # the first run produced coverage for the whole copy
+            run.append("--use-existing-coverage")
+        log(f"mutator: {rel_root}")
+        rc, out = sh(run + [rel_proj], work, args.timeout)
+        if rc not in (0, 3):
+            what = "the tests fail before any mutation" if rc == 2 else f"exit {rc}"
+            errors.append(f"mutator on {rel_root}: {what}\n{tail(out)}")
+            continue
+        coverage_ready = True
+        seen = {}
+        for status, mf, line, desc in MUTATOR_LINE.findall(out):
+            relf = os.path.relpath((work / mf).resolve(), work.resolve())
+            relf = os.path.relpath(pdir / relf, args.root)
+            orig, _, repl = desc.partition(" -> ")
+            base_id = f"{relf}:{line}:{desc}"
+            seen[base_id] = seen.get(base_id, 0) + 1
+            mutants.append({
+                "id": base_id + (f"#{seen[base_id]}" if seen[base_id] > 1 else ""),
+                "status": {"KILLED": "killed", "SURVIVED": "survived", "UNCOVERED": "no_coverage",
+                           "TIMEOUT": "timeout"}.get(status, status.lower()),
+                "tool": "mutator", "file": relf, "line": int(line), "mutator": desc,
+                "original": src_line(args.root / relf, int(line)), "mutated": f"{orig} -> {repl}"})
+    res = {"mutants": mutants}
+    if errors:
+        res["error"] = "\n".join(errors)
+    return res
+
+
 ADAPTERS = {"python": ("mutmut", run_python), "js": ("Stryker", run_js),
-            "rust": ("cargo-mutants", run_rust)}
+            "rust": ("cargo-mutants", run_rust), "go": ("mutator", run_mutator),
+            "java": ("mutator", run_mutator), "clojure": ("mutator", run_mutator),
+            "swift": ("mutator", run_mutator)}
 
 
 # ------------------------------------------------------------------ doctor
@@ -562,6 +639,9 @@ def doctor(root, args):
             projects.append(("python", d))
         if "Cargo.toml" in fns:
             projects.append(("rust", d))
+        for lang in ("go", "java", "clojure", "swift"):
+            if set(MANIFESTS[lang]) & set(fns):
+                projects.append((lang, d))
     print("# Mutation tooling doctor\n")
     out, actions = [], 0
     for lang, d in projects:
@@ -582,6 +662,14 @@ def doctor(root, args):
                      "install": None if via else "install uv (https://docs.astral.sh/uv/) or add mutmut "
                                                  "to the project's dev dependencies",
                      "scope": "machine (user)" if not via else None}
+        elif lang in MUTATOR_TOOLCHAIN:
+            tc = [t for t in MUTATOR_TOOLCHAIN[lang] if shutil.which(t)]
+            entry = {"stack": lang, "dir": label, "tool": "mutator", "optimal": bool(tc),
+                     "mode": (f"ready: Uncle Bob's mutator with {tc[0]} (fetched and kept up to "
+                              "date on first use; `factory-vendor status`)") if tc else
+                             f"missing: {' or '.join(MUTATOR_TOOLCHAIN[lang])} is not installed",
+                     "install": None if tc else f"install the {lang} toolchain",
+                     "scope": "machine (user)"}
         else:
             ok = bool(shutil.which("cargo-mutants"))
             entry = {"stack": "rust", "dir": label, "tool": "cargo-mutants", "optimal": ok,
@@ -594,7 +682,8 @@ def doctor(root, args):
         if entry["install"]:
             print(f"  RECOMMENDED ({entry['scope']}): `{entry['install']}`")
     if not projects:
-        print("No supported project manifests found (package.json, pyproject.toml/setup.py, Cargo.toml).")
+        print("No supported project manifests found (package.json, pyproject.toml/setup.py, "
+              "Cargo.toml, go.mod, pom.xml, deps.edn/bb.edn, Package.swift).")
     if args.json:
         Path(args.json).write_text(json.dumps(out, indent=2))
     print(f"\nDOCTOR: {'ACTION RECOMMENDED' if actions else 'OK'}")

@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+"""factory-vendor: manage the checkouts of Uncle Bob's crapper, dryer and mutator.
+
+The factory tools (factory-crap, factory-dry, and factory-mutate for Go / Java / Clojure /
+Swift) call this machinery themselves, so you rarely need it. They follow each tool's upstream
+main branch, check for new commits at most once a day, smoke-test every new commit, and fall
+back to the last commit that worked. See factory_lib.py for the full policy.
+
+Usage:
+  factory-vendor status            what's installed, the last good commit, pins
+  factory-vendor update [NAME ...] fetch now, update, smoke-test (default: all three)
+  factory-vendor pin NAME COMMIT   stay on COMMIT until unpinned
+  factory-vendor unpin NAME        follow upstream again
+
+Environment:
+  FACTORY_VENDOR_UPDATE  daily (default) | always | never
+  FACTORY_VENDOR_DIR     where the checkouts live (default ~/.cache/factory-vendor)
+  FACTORY_VENDOR_PYTHON  a Python >= 3.11 to build the venvs with
+"""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import factory_lib as fl  # noqa: E402
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__)
+        return 0
+    cmd, rest = argv[0], argv[1:]
+    try:
+        if cmd == "status":
+            for r in fl.status():
+                if not r["installed"]:
+                    print(f"{r['tool']:<8} not installed (installed on first use, or with `update`)")
+                    continue
+                extra = []
+                if r["pinned"]:
+                    extra.append(f"PINNED {r['pinned'][:10]}")
+                if r["skipping_broken"]:
+                    extra.append(f"skipping broken upstream {r['skipping_broken'][:10]}")
+                print(f"{r['tool']:<8} {r['commit']}  last good {r['good'] or '-'}  "
+                      f"checked {r['last_check'] or 'never'}  {'  '.join(extra)}")
+            print(f"Checkouts: {fl.HOME}")
+            return 0
+        if cmd == "update":
+            names = rest or list(fl.TOOLS)
+            for n in names:
+                if n not in fl.TOOLS:
+                    print(f"unknown tool {n}; one of {', '.join(fl.TOOLS)}", file=sys.stderr)
+                    return 1
+            failed = False
+            for n in names:
+                try:
+                    fl.ensure(n, update="always")
+                    print(f"{n}: ok at {fl.head(fl.HOME / n)[:10]}")
+                except fl.VendorError as e:
+                    failed = True
+                    print(f"{n}: ERROR {e}")
+            return 2 if failed else 0
+        if cmd in ("pin", "unpin"):
+            if not rest or rest[0] not in fl.TOOLS or (cmd == "pin") != (len(rest) == 2):
+                print(__doc__, file=sys.stderr)
+                return 1
+            fl.ensure(rest[0], update="never")
+            fl.pin(rest[0], rest[1] if cmd == "pin" else None)
+            fl.ensure(rest[0])
+            print(f"{rest[0]}: {'pinned to ' + rest[1] if cmd == 'pin' else 'following upstream'}")
+            return 0
+    except fl.VendorError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        return 2
+    print(__doc__, file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

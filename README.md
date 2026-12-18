@@ -15,7 +15,7 @@
 
 Six agents (orchestrator, architect, oracle, worker, validator, integrator), the guard hook that
 keeps each one in its role, and the tools they use (`factory-gate`, `factory-mutate`,
-`factory-browser-check`).
+`factory-crap`, `factory-dry`, `factory-browser-check`).
 
 ## How judgment and checks are split
 
@@ -27,6 +27,11 @@ keeps each one in its role, and the tools they use (`factory-gate`, `factory-mut
   legacy API, an invariant), the architect plans a check for it instead of a prose convention. A
   worker adds it and shows it fails on a deliberate violation, and at the end of the task it
   becomes a regular gate check.
+- **`factory-crap`** (a gate check) fails when the task adds a complex, under-tested function, or
+  makes one worse: CRAP = CC² × (1 − coverage)³ + CC above 30. It compares with the base commit
+  per function, so existing debt never blocks a task, but code that loses its tests does.
+- **`factory-dry`** lists structurally similar functions where one side is new code, compared
+  with the whole project. It's advisory: the validator decides which are real duplication.
 - **The validator** judges only what's left: whether the tests mean something, whether the specs'
   intent is met, and whether the change fits the codebase. When it finds a problem a tool could
   have caught, it suggests a check for a later task.
@@ -56,6 +61,28 @@ files are kept in `~/.claude/factory-backups/<timestamp>/`.
 New files must be added here by hand (`agents/...`); `--import` only updates known ones. Files
 deleted from the repo aren't removed from computers that already have them.
 
+## Uncle Bob's tools (crapper, dryer, mutator)
+
+`factory-crap`, `factory-dry`, and `factory-mutate` for Go, Java, Clojure and Swift run Robert
+C. Martin's [crapper](https://github.com/unclebob/crapper),
+[dryer](https://github.com/unclebob/dryer) and [mutator](https://github.com/unclebob/mutator)
+(0BSD). They have no releases, so the factory follows their main branch:
+
+- `./install.py` clones them into `~/.cache/factory-vendor/`, each with its own venv. A tool
+  that needs one also clones it on first use.
+- At most once a day, a tool that uses them fetches upstream and moves to the newest commit
+  (`FACTORY_VENDOR_UPDATE=always|daily|never`). Each new commit is smoke-tested. If it fails
+  with the newest dependencies, it's rebuilt with the bounds in
+  `agents/tools/factory-vendor-constraints.txt`. If it still fails, it goes back to the last
+  commit that worked and skips the broken one until upstream moves again.
+- `~/.claude/agents/tools/factory-vendor status | update | pin NAME COMMIT | unpin NAME`.
+
+They run on temporary copies of the project and never write into it: no `.metrics/` or
+`target/`, and the coverage tools crapper installs land in an overlay venv or a copied
+`node_modules`, not the project's. The mutation backends stay mutmut, Stryker and
+cargo-mutants where they exist, since their mutation sets are richer. mutator covers the
+languages that had none. Unlike its own score, uncovered sites count as surviving.
+
 ## Not included
 
 Credentials, session history, memory and other settings. Per-project decisions live in each
@@ -63,5 +90,6 @@ project's `.factory/`. Stryker is installed per project by the factory.
 
 ## Uninstall
 
-Delete the files listed under `agents/` from `~/.claude/agents`, and the `factory-guard.py` entry
-from `hooks.PreToolUse` in `~/.claude/settings.json`.
+Delete the files listed under `agents/` from `~/.claude/agents`, the `factory-guard.py` entry
+from `hooks.PreToolUse` in `~/.claude/settings.json`, and the caches `~/.cache/factory-vendor`,
+`~/.cache/factory-crap` and `~/.cache/factory-mutate`.

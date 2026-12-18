@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+"""factory-crap: fail when a task adds or worsens complex, under-tested functions (CRAP ratchet).
+
+Runs Uncle Bob's crapper (github.com/unclebob/crapper, kept up to date by factory_lib.py) on the
+base commit and on the working tree, and compares every function by namespace and name:
+
+  CRAP = CC^2 * (1 - coverage)^3 + CC    (CC: cyclomatic complexity; coverage from the tests)
+
+  FAIL     CRAP above the threshold, and the function is new or its CRAP went up
+           (new code that is complex and untested, or old code that lost its tests)
+  WORSE    CRAP went up but stays within the threshold (informational)
+  KNOWN    above the threshold, but no worse than in the base (informational)
+
+Languages: Clojure, Java, Go, TypeScript / JavaScript, Rust, Python, Swift. Coverage comes from
+each language's usual tool (pytest + coverage.py, Vitest / c8, go test, JaCoCo, cargo llvm-cov...).
+Both runs happen in temporary copies: the project is never modified (a Python venv gets an
+overlay, so coverage tools that crapper installs don't land in it). The base run is cached by
+commit.
+
+Usage:
+  factory-crap [--base REF] [--threshold N] [--root DIR] [--json OUT] [--timeout S]
+               [--source-root DIR ...] [--coverage-command CMD]
+
+  --base REF            what the work is compared with (default HEAD: the uncommitted work)
+  --threshold N         highest acceptable CRAP score (default 30, crapper's "risky" line)
+  --source-root DIR     analyze only this tree (repeatable; default: the whole project)
+  --coverage-command C  run C instead of crapper's per-language coverage commands; it must
+                        write the usual reports (see crapper's README)
+  --timeout S           seconds for each crapper run, tests included (default 1800)
+
+As a factory-gate check: {"name": "crap", "cmd": "~/.claude/agents/tools/factory-crap",
+"kind": "test"}. With nothing changed (as when the baseline is recorded) it is SKIPPED, exit 0.
+
+Output: a Markdown report ending with exactly one line  RESULT: PASS | FAIL | SKIPPED | ERROR
+Exit codes: 0 PASS or SKIPPED, 1 FAIL, 2 ERROR.
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import factory_lib as fl  # noqa: E402
+
+JS_EXT = (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs")
+SOURCE_EXT = (".clj", ".cljc", ".cljs", ".bb", ".java", ".go", ".ts", ".tsx", ".mts", ".cts",
+              ".js", ".jsx", ".mjs", ".cjs", ".rs", ".py", ".swift")
+CACHE = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "factory-crap"
+ZERO = re.compile(r"^.*will score 0%.*$", re.M)
+
+
+def crapper_run(cmd, work, args):
+    full = [*cmd, "--root", str(work)]
+    for s in args.source_root or []:
+        full += ["--source-root", s]
+    if args.coverage_command:
+        full += ["--coverage-command", args.coverage_command]
+    try:
+        p = subprocess.run(full, cwd=work, capture_output=True, text=True, timeout=args.timeout,
+                           stdin=subprocess.DEVNULL)
+        out, rc = p.stdout + p.stderr, p.returncode
+    except subprocess.TimeoutExpired:
+        return None, f"crapper timed out after {args.timeout}s"
+    snap = work / ".metrics" / "crap.edn"
+    if rc != 0 or not snap.is_file():
+        if "No source files to analyze" in out:
+            return [], out
+        return None, f"crapper exited {rc}:\n{fl.tail(out, 30)}"
+    return fl.read_edn(snap.read_text()).get("entries", []), out
+
+
+def by_key(entries):
+    """namespace/name -> worst entry (overloads share a key)."""
+    out = {}
+    for e in entries:
+        k = f"{e.get('namespace')}/{e.get('name')}"
+        if k not in out or (e.get("crap") or 0) > (out[k].get("crap") or 0):
+            out[k] = e
+    return out
+
+
+def needed_coverage(cc, threshold):
+    """Coverage that brings CRAP to the threshold at this complexity, or None if none can."""
+    if cc >= threshold:
+        return None
+    return max(0.0, 1 - ((threshold - cc) / cc ** 2) ** (1 / 3)) * 100
+
+
+def full_node_modules(root, files):
+    """Vitest packages lacking a coverage provider: crapper installs one into node_modules, so
+    those get a real copy instead of a link to the project's."""
+    out = set()
+    for f in files:
+        if not f.endswith(JS_EXT):
+            continue
+        d = (root / f).parent
+        while d != root.parent:
+            if (d / "package.json").is_file():
+                if (d / "node_modules/vitest").exists() and not (d / "node_modules/@vitest/coverage-v8").exists() \
+                        and not (d / "node_modules/@vitest/coverage-istanbul").exists():
+                    out.add(d.resolve())
+                break
+            d = d.parent
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--base", default="HEAD")
+    ap.add_argument("--threshold", type=float, default=30.0)
+    ap.add_argument("--root")
+    ap.add_argument("--json")
+    ap.add_argument("--timeout", type=int, default=1800)
+    ap.add_argument("--source-root", action="append")
+    ap.add_argument("--coverage-command")
+    args = ap.parse_args()
+    root = Path(args.root).resolve() if args.root else (fl.git_root(os.getcwd()) or Path.cwd().resolve())
+    print("# CRAP report (crapper)\n")
+
+    def finish(status, code, result=None, msg=None):
+        if msg:
+            print(msg + "\n")
+        print(f"RESULT: {status}")
+        if args.json:
+            Path(args.json).write_text(json.dumps({"result": status, **(result or {})}, indent=2) + "\n")
+        return code
+
+    changed = fl.changed_lines(root, args.base)
+    sources = [f for f in changed if f.endswith(SOURCE_EXT)]
+    if not sources:
+        return finish("SKIPPED", 0, msg="No changed source files.")
+    if any(f.endswith(".rs") for f in sources) and not (
+            shutil.which("cargo-llvm-cov") or shutil.which("cargo-tarpaulin")):
+        return finish("ERROR", 2, msg="Rust coverage needs cargo-llvm-cov (crapper would install it "
+                      "machine-wide on its own). Install it once with: "
+                      "`cargo install cargo-llvm-cov --locked`")
+    try:
+        cmd = fl.ensure("crapper")
+    except fl.VendorError as e:
+        return finish("ERROR", 2, msg=f"crapper unavailable: {e}")
+    crapper_rev = fl.head(fl.HOME / "crapper")
+    base_sha = fl.resolve_commit(root, args.base)
+    full_nm = full_node_modules(root, sources)
+
+    with tempfile.TemporaryDirectory(prefix="factory-crap-") as tmp:
+        # Base side, cached per base commit, crapper version and options.
+        base_entries, notes = [], []
+        if base_sha:
+            key = hashlib.sha256(json.dumps([base_sha, crapper_rev, args.source_root,
+                                             args.coverage_command]).encode()).hexdigest()[:20]
+            cache = CACHE / hashlib.sha256(str(root).encode()).hexdigest()[:12] / f"{key}.json"
+            if cache.is_file():
+                base_entries = json.loads(cache.read_text())
+            else:
+                print(f"[factory-crap] scoring the base ({base_sha[:10]})", file=sys.stderr, flush=True)
+                work = fl.materialize(root, Path(tmp) / "base", commit=base_sha, full_node_modules=full_nm)
+                base_entries, out = crapper_run(cmd, work, args)
+                if base_entries is None:
+                    return finish("ERROR", 2, msg=f"Scoring the base failed: {out}")
+                if ZERO.search(out):
+                    notes.append("Base coverage failed for some languages (scored 0%), so the "
+                                 "base scores are too high and fewer functions count as WORSE:\n"
+                                 + "\n".join(ZERO.findall(out)))
+                else:
+                    cache.parent.mkdir(parents=True, exist_ok=True)
+                    cache.write_text(json.dumps(base_entries))
+        print("[factory-crap] scoring the working tree", file=sys.stderr, flush=True)
+        work = fl.materialize(root, Path(tmp) / "work", full_node_modules=full_nm)
+        entries, out = crapper_run(cmd, work, args)
+        if entries is None:
+            return finish("ERROR", 2, msg=f"Scoring the working tree failed: {out}")
+        zero = ZERO.findall(out)
+        if zero:
+            return finish("ERROR", 2, msg="Coverage couldn't be measured, so every function would "
+                          "score as untested:\n" + "\n".join(zero) + "\n\n" + fl.tail(out, 25))
+        tests_failed = re.findall(r"^.*tests exited \d+.*$", out, re.M)
+
+    base, now = by_key(base_entries), by_key(entries)
+    rows = {"FAIL": [], "WORSE": [], "KNOWN": []}
+    improved = 0
+    for k, e in sorted(now.items()):
+        c = e.get("crap")
+        if c is None:
+            continue
+        b = base.get(k, {}).get("crap") if k in base else None
+        worse = k not in base or b is None or c > b + 0.05
+        if c > args.threshold and worse:
+            rows["FAIL"].append((k, e, b))
+        elif c > args.threshold:
+            rows["KNOWN"].append((k, e, b))
+        elif worse and k in base:
+            rows["WORSE"].append((k, e, b))
+        elif b is not None and c < b - 0.05:
+            improved += 1
+
+    def line(k, e, b):
+        was = "new" if b is None else f"{b:.1f}"
+        return (f"| `{k}` | {e.get('complexity')} | {e.get('coverage') or 0:.0f}% | "
+                f"{was} -> {e['crap']:.1f} |")
+
+    print(f"Threshold: {args.threshold:g} · base: {base_sha[:10] if base_sha else 'none (all new)'}"
+          f" · {len(now)} function(s) scored · {improved} improved\n")
+    if tests_failed:
+        print("Note: some tests failed during the coverage run; coverage was still recorded:\n"
+              + "\n".join(tests_failed) + "\n")
+    for n in notes:
+        print(f"Note: {n}\n")
+    for kind, title in (("FAIL", "Above the threshold and new or worse (blocking)"),
+                        ("WORSE", "Worse, within the threshold (informational)"),
+                        ("KNOWN", "Above the threshold already in the base (informational)")):
+        if not rows[kind]:
+            continue
+        print(f"## {kind}: {title}\n\n| function | CC | coverage | CRAP |\n|---|---|---|---|")
+        for r in rows[kind]:
+            print(line(*r))
+        print()
+    if rows["FAIL"]:
+        print("How to fix each FAIL (judgment: pick per function):")
+        for k, e, _ in rows["FAIL"]:
+            need = needed_coverage(e.get("complexity") or 0, args.threshold)
+            fix = (f"cover it to >= {need:.0f}% (tests for its untested branches), or simplify it"
+                   if need is not None else
+                   f"split or simplify it: CC {e.get('complexity')} exceeds the threshold even "
+                   "at 100% coverage")
+            print(f"- `{k}`: {fix}")
+        print()
+    result = {"threshold": args.threshold, "base": base_sha,
+              **{k.lower(): [{"function": r[0], **r[1], "base_crap": r[2]} for r in v]
+                 for k, v in rows.items()}}
+    if rows["FAIL"]:
+        return finish("FAIL", 1, result)
+    return finish("PASS", 0, result)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

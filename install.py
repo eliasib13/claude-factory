@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Install the software factory into Claude Code's user config.
 
-  ./install.py            install or update the files and the guard hook, then check dependencies
+  ./install.py            install or update the files and the guard hook, check dependencies, and
+                          fetch or update Uncle Bob's crapper, dryer and mutator (--no-vendor skips)
   ./install.py --dry-run  show what would change, change nothing
   ./install.py --check    compare the installed copy with this repo (exit 1 if they differ)
   ./install.py --import   copy edits made in the installed files back into this repo
@@ -88,6 +89,26 @@ def merged_settings(text):
     return (json.dumps(cfg, indent=2, ensure_ascii=False) + "\n").encode()
 
 
+def vendor():
+    """Fetch or update crapper, dryer and mutator now, with the installed copy of factory_lib."""
+    print("\nUncle Bob's tools (crapper, dryer, mutator; followed upstream, smoke-tested):")
+    sys.path.insert(0, str(TARGET / "agents" / "tools"))
+    try:
+        import factory_lib
+    except ImportError as e:
+        print(f"  MISSING factory_lib ({e})")
+        return
+    for name in factory_lib.TOOLS:
+        try:
+            factory_lib.ensure(name, update="always")
+            print(f"  ok      {name} at {factory_lib.head(factory_lib.HOME / name)[:10]}")
+        except factory_lib.VendorError as e:
+            first = str(e).splitlines()[0]
+            print(f"  ERROR   {name}: {first}\n          factory-crap / factory-dry / mutation for "
+                  "Go, Java, Clojure and Swift report ERROR until this works; retry with "
+                  "~/.claude/agents/tools/factory-vendor update")
+
+
 def dependencies():
     print("\nDependencies:")
     pw = Path.home() / ".cache/factory-browser/node_modules/playwright-core"
@@ -103,6 +124,10 @@ def dependencies():
          "https://docs.astral.sh/uv/"),
         (shutil.which("cargo-mutants"), "cargo-mutants", "Rust mutation testing",
          "cargo install cargo-mutants --locked"),
+        (sys.version_info >= (3, 11) or shutil.which("uv"), "python3 >= 3.11 (or uv)",
+         "crapper, dryer and mutator", "install Python 3.11+ or uv"),
+        (shutil.which("cargo-llvm-cov") or shutil.which("cargo-tarpaulin") or not shutil.which("cargo"),
+         "cargo-llvm-cov", "CRAP scores for Rust", "cargo install cargo-llvm-cov --locked"),
     ):
         print(f"  {'ok     ' if ok else 'MISSING'} {name} ({why})" + ("" if ok else f" -> {fix}"))
 
@@ -114,6 +139,9 @@ def main():
     g.add_argument("--dry-run", action="store_true")
     g.add_argument("--check", action="store_true")
     g.add_argument("--import", dest="import_", action="store_true")
+    ap.add_argument("--no-vendor", action="store_true",
+                    help="don't fetch or update crapper, dryer and mutator now (they're fetched on "
+                         "first use anyway)")
     args = ap.parse_args()
     print(f"Target: {TARGET}")
 
@@ -170,6 +198,8 @@ def main():
     if args.check:
         return 1 if plan else 0
     dependencies()
+    if writing and not args.no_vendor:
+        vendor()
     if writing and plan:
         print("\nRestart Claude Code, then run `claude --agent orchestrator` in a project.")
     return 0

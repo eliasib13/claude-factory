@@ -33,6 +33,15 @@ anything under `.factory/`). A guard hook enforces this: writes elsewhere, mutat
    pass/fail as each one's baseline. Step 2's test IDs are still needed: the gate knows only that
    the suite failed, the validator compares which tests failed. Greenfield: list the checks the
    chosen stack will have (the S-items create them); there's no baseline to record.
+   **CRAP ratchet:** when the project's main language is Python, JS/TS, Go, Java (Maven), Rust,
+   Clojure or Swift and it has tests, add
+   `{"name": "crap", "cmd": "~/.claude/agents/tools/factory-crap", "kind": "test"}` unless
+   `gate.json` has it. It runs Uncle Bob's crapper on the base and on the work, and fails only
+   on functions that are new or got worse AND score above 30 (complex and under-tested), so old
+   debt never blocks a task. It reruns the suite with coverage, so give it `"timeout"` like the
+   tests check. For a monorepo, scope it with `--source-root <dir>` (repeatable). Rust needs
+   `cargo-llvm-cov` on the machine: if missing, list it as `[USER]`
+   (`cargo install cargo-llvm-cov --locked`).
 2b. **Mutation tooling:** run `~/.claude/agents/tools/factory-mutate --doctor` (for greenfield,
    do it mentally once the stack is chosen: JS/TS on vitest, jest, mocha, karma or jasmine ⇒ the
    Stryker packages belong in the initial devDependencies). For each `RECOMMENDED` line:
@@ -119,7 +128,8 @@ wait for a notification: block on the real event instead.
                    each rule, the gate check that enforces it, or "judgment: no tool can decide")
 ## Build & test   (exact commands: full suite, and how to run a single test file)
 ## Mutation testing  (tool: `~/.claude/agents/tools/factory-mutate`; record the stack it will
-                      use (mutmut / Stryker / cargo-mutants) and the min score, default 80.
+                      use (mutmut / Stryker / cargo-mutants; Uncle Bob's mutator for Go, Java,
+                      Clojure and Swift) and the min score, default 80.
                       Lower it only for legacy code with a stated reason. If the stack is
                       unsupported or the tool needs installing (cargo-mutants), mark it [USER].)
 ## Test plan      (for each W-item: concrete test cases as given/when/then, including edge
