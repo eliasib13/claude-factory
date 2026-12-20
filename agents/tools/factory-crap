@@ -15,13 +15,17 @@ Languages: Clojure, Java, Go, TypeScript / JavaScript, Rust, Python, Swift. Cove
 each language's usual tool (pytest + coverage.py, Vitest / c8, go test, JaCoCo, cargo llvm-cov...).
 Both runs happen in temporary copies: the project is never modified (a Python venv gets an
 overlay, so coverage tools that crapper installs don't land in it). The base run is cached by
-commit.
+commit. When Vitest has no coverage provider, this tool installs @vitest/coverage-v8 into the
+copy itself, at the project's Vitest version and keeping its package-lock.json, so the tests run
+against the project's locked dependencies (crapper's own install ignores the lockfile and can
+upgrade them).
 
 Usage:
-  factory-crap [--base REF] [--threshold N] [--root DIR] [--json OUT] [--timeout S]
+  factory-crap [--base REF | --all] [--threshold N] [--root DIR] [--json OUT] [--timeout S]
                [--source-root DIR ...] [--coverage-command CMD]
 
   --base REF            what the work is compared with (default HEAD: the uncommitted work)
+  --all                 audit the whole project: no base, every function counts as new
   --threshold N         highest acceptable CRAP score (default 30, crapper's "risky" line)
   --source-root DIR     analyze only this tree (repeatable; default: the whole project)
   --coverage-command C  run C instead of crapper's per-language coverage commands; it must
@@ -32,6 +36,8 @@ As a factory-gate check: {"name": "crap", "cmd": "~/.claude/agents/tools/factory
 "kind": "test"}. With nothing changed (as when the baseline is recorded) it is SKIPPED, exit 0.
 
 Output: a Markdown report ending with exactly one line  RESULT: PASS | FAIL | SKIPPED | ERROR
+When a coverage run has failing tests, the report names them and gives the path of the full
+log (kept in the cache folder, per project, until the next run).
 Exit codes: 0 PASS or SKIPPED, 1 FAIL, 2 ERROR.
 """
 import argparse
@@ -53,6 +59,37 @@ SOURCE_EXT = (".clj", ".cljc", ".cljs", ".bb", ".java", ".go", ".ts", ".tsx", ".
               ".js", ".jsx", ".mjs", ".cjs", ".rs", ".py", ".swift")
 CACHE = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "factory-crap"
 ZERO = re.compile(r"^.*will score 0%.*$", re.M)
+# One line per failing test, in the formats of Vitest/Jest, pytest, go test, cargo test and JUnit.
+FAILED_TEST = re.compile(r"^\s*(?:(?:FAIL|FAILED|ERROR)\s+\S.*|--- FAIL: .*|test \S+ \.\.\. FAILED"
+                         r"|✕ .*|\[ERROR\] +\S+\.\S+:\d+ .*)$", re.M)
+# Bump when the way coverage is produced changes, so cached base scores are recomputed.
+RUN_FORMAT = 2
+
+
+def failed_tests(out, limit=30):
+    """The failing tests named in a run's output, each once, in order."""
+    seen = []
+    for m in FAILED_TEST.finditer(out):
+        t = m.group(0).strip()
+        if t not in seen:
+            seen.append(t)
+    more = len(seen) - limit
+    return seen[:limit] + ([f"... and {more} more"] if more > 0 else [])
+
+
+def save_log(root, side, out):
+    """Keeps a run's full output for reading after the temporary copy is gone."""
+    path = CACHE / hashlib.sha256(str(root).encode()).hexdigest()[:12] / f"last-{side}.log"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(out)
+    return path
+
+
+def failure_detail(root, side, out):
+    """The failing tests and where the full log is, for a report."""
+    tests = failed_tests(out)
+    listed = ("Failing tests:\n" + "\n".join(f"- {t}" for t in tests) + "\n\n") if tests else ""
+    return f"{listed}Full log: {save_log(root, side, out)}"
 
 
 def crapper_run(cmd, work, args):
@@ -110,9 +147,33 @@ def full_node_modules(root, files):
     return out
 
 
+def own_vitest_coverage(root, work, full_nm):
+    """Installs @vitest/coverage-v8 in the copy at `work`, for each package that needs it, so
+    crapper finds it and doesn't install it itself without the lockfile. Returns notes."""
+    notes = []
+    for d in sorted(full_nm):
+        rel = d.relative_to(root.resolve())
+        pkg = work / rel
+        if not (pkg / "package-lock.json").is_file():
+            notes.append(f"{rel or '.'}: no package-lock.json, so crapper installs the coverage "
+                         "provider itself and may test newer dependencies than the project's.")
+            continue
+        try:
+            version = json.loads((pkg / "node_modules/vitest/package.json").read_text())["version"]
+        except (OSError, ValueError, KeyError):
+            continue
+        rc, out = fl.run(["npm", "install", "--no-save", "--no-audit", "--no-fund", "--ignore-scripts",
+                          f"@vitest/coverage-v8@{version}"], cwd=pkg, timeout=600)
+        if rc != 0:
+            notes.append(f"{rel or '.'}: installing @vitest/coverage-v8@{version} with the lockfile "
+                         f"failed, so crapper installs it itself:\n{fl.tail(out, 5)}")
+    return notes
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--base", default="HEAD")
+    ap.add_argument("--all", action="store_true")
     ap.add_argument("--threshold", type=float, default=30.0)
     ap.add_argument("--root")
     ap.add_argument("--json")
@@ -131,7 +192,7 @@ def main():
             Path(args.json).write_text(json.dumps({"result": status, **(result or {})}, indent=2) + "\n")
         return code
 
-    changed = fl.changed_lines(root, args.base)
+    changed = {f: None for f in fl.project_files(root)} if args.all else fl.changed_lines(root, args.base)
     sources = [f for f in changed if f.endswith(SOURCE_EXT)]
     if not sources:
         return finish("SKIPPED", 0, msg="No changed source files.")
@@ -145,41 +206,56 @@ def main():
     except fl.VendorError as e:
         return finish("ERROR", 2, msg=f"crapper unavailable: {e}")
     crapper_rev = fl.head(fl.HOME / "crapper")
-    base_sha = fl.resolve_commit(root, args.base)
+    base_sha = None if args.all else fl.resolve_commit(root, args.base)
     full_nm = full_node_modules(root, sources)
 
+    def prepare(work):
+        """The copy at `work`, with the coverage provider installed as the lockfile allows."""
+        if not args.coverage_command:
+            for n in own_vitest_coverage(root, work, full_nm):
+                if n not in notes:
+                    notes.append(n)
+        return work
+
+    notes = []
     with tempfile.TemporaryDirectory(prefix="factory-crap-") as tmp:
         # Base side, cached per base commit, crapper version and options.
-        base_entries, notes = [], []
+        base_entries = []
         if base_sha:
             key = hashlib.sha256(json.dumps([base_sha, crapper_rev, args.source_root,
-                                             args.coverage_command]).encode()).hexdigest()[:20]
+                                             args.coverage_command, RUN_FORMAT]).encode()).hexdigest()[:20]
             cache = CACHE / hashlib.sha256(str(root).encode()).hexdigest()[:12] / f"{key}.json"
             if cache.is_file():
                 base_entries = json.loads(cache.read_text())
             else:
                 print(f"[factory-crap] scoring the base ({base_sha[:10]})", file=sys.stderr, flush=True)
-                work = fl.materialize(root, Path(tmp) / "base", commit=base_sha, full_node_modules=full_nm)
+                work = prepare(fl.materialize(root, Path(tmp) / "base", commit=base_sha,
+                                              full_node_modules=full_nm))
                 base_entries, out = crapper_run(cmd, work, args)
                 if base_entries is None:
                     return finish("ERROR", 2, msg=f"Scoring the base failed: {out}")
                 if ZERO.search(out):
                     notes.append("Base coverage failed for some languages (scored 0%), so the "
                                  "base scores are too high and fewer functions count as WORSE:\n"
-                                 + "\n".join(ZERO.findall(out)))
+                                 + "\n".join(ZERO.findall(out)) + "\n\n" + failure_detail(root, "base", out))
                 else:
                     cache.parent.mkdir(parents=True, exist_ok=True)
                     cache.write_text(json.dumps(base_entries))
         print("[factory-crap] scoring the working tree", file=sys.stderr, flush=True)
-        work = fl.materialize(root, Path(tmp) / "work", full_node_modules=full_nm)
+        work = prepare(fl.materialize(root, Path(tmp) / "work", full_node_modules=full_nm))
         entries, out = crapper_run(cmd, work, args)
         if entries is None:
             return finish("ERROR", 2, msg=f"Scoring the working tree failed: {out}")
         zero = ZERO.findall(out)
         if zero:
+            for n in notes:
+                print(f"Note: {n}\n")
             return finish("ERROR", 2, msg="Coverage couldn't be measured, so every function would "
-                          "score as untested:\n" + "\n".join(zero) + "\n\n" + fl.tail(out, 25))
+                          "score as untested:\n" + "\n".join(zero) + "\n\n" + fl.tail(out, 15)
+                          + "\n\n" + failure_detail(root, "work", out))
         tests_failed = re.findall(r"^.*tests exited \d+.*$", out, re.M)
+        if tests_failed:
+            tests_failed.append(failure_detail(root, "work", out))
 
     base, now = by_key(base_entries), by_key(entries)
     rows = {"FAIL": [], "WORSE": [], "KNOWN": []}
@@ -227,7 +303,9 @@ def main():
             fix = (f"cover it to >= {need:.0f}% (tests for its untested branches), or simplify it"
                    if need is not None else
                    f"split or simplify it: CC {e.get('complexity')} exceeds the threshold even "
-                   "at 100% coverage")
+                   "at 100% coverage. Nested functions, closures and callbacks count toward the "
+                   "function that contains them, so move logic out to module-level functions or "
+                   "methods; inner helpers don't lower it")
             print(f"- `{k}`: {fix}")
         print()
     result = {"threshold": args.threshold, "base": base_sha,

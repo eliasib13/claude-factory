@@ -13,10 +13,11 @@ one function is a coherence problem; two forms that only look alike are fine.
 It runs on a temporary copy of the project's source files; the project is never modified.
 
 Usage:
-  factory-dry [--base REF] [--root DIR] [--json OUT] [--threshold N] [--min-lines N]
+  factory-dry [--base REF | --all] [--root DIR] [--json OUT] [--threshold N] [--min-lines N]
               [--min-nodes N]
 
   --base REF       what the work is compared with (default HEAD: the uncommitted work)
+  --all            audit the whole project: every candidate pair counts, changed or not
   --threshold N    minimum structural similarity, 0..1 (default 0.82, dryer's)
   --min-lines N    minimum lines in a candidate form (default 4)
   --min-nodes N    minimum normalized syntax nodes (default 20)
@@ -45,6 +46,7 @@ SOURCE_EXT = (".clj", ".cljc", ".cljs", ".cljd", ".bb", ".java", ".go", ".ts", "
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--base", default="HEAD")
+    ap.add_argument("--all", action="store_true")
     ap.add_argument("--root")
     ap.add_argument("--json")
     ap.add_argument("--threshold", default="0.82")
@@ -62,9 +64,10 @@ def main():
             Path(args.json).write_text(json.dumps({"result": status, **(result or {})}, indent=2) + "\n")
         return code
 
-    changed = {f: l for f, l in fl.changed_lines(root, args.base).items() if f.endswith(SOURCE_EXT)}
+    lines = {f: None for f in fl.project_files(root)} if args.all else fl.changed_lines(root, args.base)
+    changed = {f: l for f, l in lines.items() if f.endswith(SOURCE_EXT)}
     if not changed:
-        return finish("SKIPPED", 0, msg="No changed source files.")
+        return finish("SKIPPED", 0, msg="No source files." if args.all else "No changed source files.")
     try:
         cmd = fl.ensure("dryer")
     except fl.VendorError as e:
@@ -99,13 +102,14 @@ def main():
         if lt or rt:
             hits.append({**c, "left_changed": lt, "right_changed": rt})
     hits.sort(key=lambda c: -c["score"])
+    scope = "source file(s) of the project" if args.all else "changed source file(s)"
 
     if warnings.strip():
         print(f"dryer warnings:\n```\n{warnings}\n```\n")
     if not hits:
         return finish("PASS", 0, {"candidates": []},
-                      f"No duplicate candidates involve the {len(changed)} changed source file(s).")
-    print(f"{len(hits)} candidate pair(s) involve changed code (score = structural similarity, "
+                      f"No duplicate candidates involve the {len(changed)} {scope}.")
+    print(f"{len(hits)} candidate pair(s) involve the {scope} (score = structural similarity, "
           "1.0 = same shape). `*` marks the changed side.\n")
     for i, c in enumerate(hits, 1):
         def where(side, ch):
