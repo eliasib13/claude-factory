@@ -30,8 +30,10 @@ keeps each one in its role, and the tools they use (`factory-gate`, `factory-mut
 - **`factory-crap`** (a gate check) fails when the task adds a complex, under-tested function, or
   makes one worse: CRAP = CC² × (1 − coverage)³ + CC above 30. It compares with the base commit
   per function, so existing debt never blocks a task, but code that loses its tests does.
+  `factory-crap --all` audits the whole project instead (every function counts as new).
 - **`factory-dry`** lists structurally similar functions where one side is new code, compared
   with the whole project. It's advisory: the validator decides which are real duplication.
+  `factory-dry --all` lists every candidate pair in the project.
 - **The validator** judges only what's left: whether the tests mean something, whether the specs'
   intent is met, and whether the change fits the codebase. When it finds a problem a tool could
   have caught, it suggests a check for a later task.
@@ -79,7 +81,10 @@ C. Martin's [crapper](https://github.com/unclebob/crapper),
 
 They run on temporary copies of the project and never write into it: no `.metrics/` or
 `target/`, and the coverage tools crapper installs land in an overlay venv or a copied
-`node_modules`, not the project's. The mutation backends stay mutmut, Stryker and
+`node_modules`, not the project's. For Vitest, `factory-crap` installs the coverage provider
+into the copy itself, keeping `package-lock.json`, so the tests run against the project's locked
+dependencies rather than whatever npm resolves that day. When a coverage run has failing tests,
+the report names them and points to the full log in `~/.cache/factory-crap/`. The mutation backends stay mutmut, Stryker and
 cargo-mutants where they exist, since their mutation sets are richer. mutator covers the
 languages that had none. Unlike its own score, uncovered sites count as surviving.
 
